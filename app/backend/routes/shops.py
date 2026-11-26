@@ -1,7 +1,9 @@
 """`/shops/*` and `/orders/*` endpoints consumed by `ShopRemoteDataSource`."""
 
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import datetime
 import hashlib
+import re
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from google.cloud import firestore
 from flask import Blueprint, g, jsonify, request
 from google.cloud.firestore_v1.base_query import FieldFilter
@@ -244,7 +246,7 @@ def _whole_quantity(value, *, allow_zero=False):
 
 
 def _create_orders(payload, lines):
-    from routes.khata import lookup_ledger_txn, _money_paise, KhataError
+    from routes.khata import lookup_ledger_txn, _money_paise, KhataError, _parties_txn, _name
     if not isinstance(payload, dict) or not isinstance(lines, list) or not 1 <= len(lines) <= 50:
         return {"detail": "Between 1 and 50 cart lines are required"}, 422
     method = payload.get("payment_method", "cash")
@@ -302,10 +304,42 @@ def _create_orders(payload, lines):
         vendor = doc(USERS, vendor_id).get(transaction=tx)
         if not vendor.exists or (vendor.to_dict() or {}).get("role") != "vendor" or (vendor.to_dict() or {}).get("is_suspended"):
             raise ValueError("Shop is unavailable")
+        vendor_data = vendor.to_dict() or {}
+        shop_title = vendor_data.get("shop_name") or vendor_data.get("full_name") or "SHOP"
+        shop_code = re.sub(r'[^A-Z0-9]', '', shop_title.upper())[:4] or "SHOP"
+        date_str = datetime.datetime.now(datetime.timezone.utc).strftime("%y%m%d")
+        batch_hash = hashlib.sha256(f"{batch_ref.id}:{g.user_id}".encode()).hexdigest()[:4].upper()
+        batch_order_reference = f"{shop_code}-{date_str}-{batch_hash}"
         ledger_ref = ledger = None
-        if method == "khata":
+        new_ledger_data = None
+        reactivate_ledger = False
+        if method in {"khata", "credit"}:
             ledger_ref, ledger, exists = lookup_ledger_txn(tx, vendor_id, g.user_id)
-            if not exists or ledger.get("status") != "active":
+            auto_init = bool(payload.get("auto_open_ledger") or payload.get("auto_initialize"))
+            if not exists:
+                if auto_init:
+                    timestamp = now_iso()
+                    v_party, c_party = _parties_txn(tx, vendor_id, g.user_id)
+                    new_ledger_data = {
+                        "vendor_id": vendor_id,
+                        "vendor_name": _name(v_party, vendor=True),
+                        "customer_id": g.user_id,
+                        "customer_name": _name(c_party),
+                        "balance": 0.0,
+                        "status": "active",
+                        "created_at": timestamp,
+                        "updated_at": timestamp,
+                    }
+                    ledger = new_ledger_data
+                else:
+                    raise ValueError("Ask the shop owner to open an active Khata ledger first")
+            elif ledger.get("status") == "settled":
+                if auto_init:
+                    reactivate_ledger = True
+                    ledger = {**ledger, "status": "active"}
+                else:
+                    raise ValueError("Ask the shop owner to open an active Khata ledger first")
+            elif ledger.get("status") != "active":
                 raise ValueError("Ask the shop owner to open an active Khata ledger first")
         documents = []
         debt = 0
@@ -330,8 +364,11 @@ def _create_orders(payload, lines):
                 if stock < quantity:
                     raise ValueError("Insufficient stock")
             debt += total
+            line_hash = hashlib.sha256(f"{ref.id}:{batch_ref.id}".encode()).hexdigest()[:4].upper()
+            line_order_ref = f"{shop_code}-{date_str}-{line_hash}" if len(order_refs) > 1 else batch_order_reference
             documents.append((ref, snap.reference, stock, quantity, {
                 "customer_id": g.user_id, "vendor_id": vendor_id, "item_id": item_id,
+                "order_reference": line_order_ref,
                 "quantity": quantity, "total_price": total / 100, "total_paise": total,
                 "status": "pending", "payment_status": "pending", "payment_method": method,
                 "partial_amount_paid": 0.0, "due_amount": total / 100,
@@ -371,6 +408,11 @@ def _create_orders(payload, lines):
             if new_balance > 1_000_000_000:
                 raise ValueError("Khata balance exceeds the supported limit")
         # All related documents were read before the first transaction write.
+        if new_ledger_data:
+            new_ledger_data["balance"] = new_balance / 100
+            tx.set(ledger_ref, new_ledger_data)
+        elif reactivate_ledger:
+            tx.set(ledger_ref, {"status": "active", "balance": new_balance / 100, "updated_at": now_iso()}, merge=True)
         for ref, item_ref, stock, quantity, data in documents:
             data["lifecycle"] = native_lifecycle()
             tx.create(ref, data)
@@ -381,16 +423,18 @@ def _create_orders(payload, lines):
                 tx.create(doc(KHATA_TRANSACTIONS, f"order_{ref.id}"), {
                     "ledger_id": ledger_ref.id, "vendor_id": vendor_id,
                     "customer_id": g.user_id, "type": "credit", "amount": data["total_price"],
-                    "order_id": ref.id, "batch_id": batch_ref.id,
+                    "order_id": ref.id, "order_reference": data.get("order_reference") or batch_order_reference, "batch_id": batch_ref.id,
                     "item_name": data.get("item_name") or "Product",
                     "quantity_label": quantity_label(data["quantity"], data),
                     "description": f"{data.get('item_name') or 'Product'} · {quantity_label(data['quantity'], data)}",
+                    "status": "confirmed",
                     "created_at": now_iso(),
                 })
-        if ledger_ref:
+        if ledger_ref and not new_ledger_data and not reactivate_ledger:
             tx.update(ledger_ref, {"balance": new_balance / 100, "updated_at": now_iso()})
         response = {"batch_id": batch_ref.id, "order_ids": [r.id for r in order_refs],
                     "order_id": order_refs[-1].id, "uid": order_refs[-1].id,
+                    "order_reference": batch_order_reference,
                     "vendor_id": vendor_id, "count": len(order_refs), "total_price": debt / 100,
                     "subtotal": subtotal / 100, "discount_amount": promotion["amount_paise"] / 100,
                     "promotion_id": promotion["promotion_id"], "promotion_revision": promotion["promotion_revision"],
@@ -398,7 +442,7 @@ def _create_orders(payload, lines):
         tx.create(batch_ref, {"customer_id": g.user_id, "fingerprint": fingerprint,
                               "response": response, "promotion_rules": promotion["promotion_rules"], "created_at": now_iso()})
         event = notification_data(vendor_id, "new_order", "New order",
-            f"{customer_name or 'A customer'} placed an order for INR {debt / 100:.2f}.", response["order_id"])
+            f"{customer_name or 'A customer'} placed order #{batch_order_reference} for INR {debt / 100:.2f}.", response["order_id"])
         tx.set(col(NOTIFICATIONS).document(), event)
         return response, event
     try:

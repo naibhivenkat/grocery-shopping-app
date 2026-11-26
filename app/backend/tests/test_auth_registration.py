@@ -202,6 +202,40 @@ class RegistrationTests(unittest.TestCase):
         self.assertEqual(self.store.data[(storage.USERS, "prior")], before)
         self.assertNotEqual(self.store.data[reservation.key]["user_id"], "prior")
 
+    def test_registration_with_global_address_and_vendor_shop_fields(self):
+        self.otp()
+        payload = {
+            "country": "India",
+            "state": "Karnataka",
+            "district": "Bengaluru Urban",
+            "taluk": "Bengaluru South",
+            "city": "Bengaluru",
+            "street": "100 Feet Road",
+            "building": "Tower B, Apt 402",
+            "landmark": "Near Metro Station",
+            "postal_code": "560038",
+            "latitude": 12.9716,
+            "longitude": 77.5946,
+            "location_accuracy": 5.0,
+            "coverage_status": "within_coverage",
+            "role": "vendor",
+            "shop_name": "Bengaluru Organic Hub",
+            "shop_city": "Bengaluru",
+            "shop_street": "Main Street",
+        }
+        response = self.register(**payload)
+        self.assertEqual(response.status_code, 201)
+        user = self.users()[0]
+        self.assertEqual(user["country"], "India")
+        self.assertEqual(user["city"], "Bengaluru")
+        self.assertEqual(user["district"], "Bengaluru Urban")
+        self.assertEqual(user["taluk"], "Bengaluru South")
+        self.assertEqual(user["postal_code"], "560038")
+        self.assertEqual(user["latitude"], 12.9716)
+        self.assertEqual(user["longitude"], 77.5946)
+        self.assertEqual(user["shop_name"], "Bengaluru Organic Hub")
+        self.assertEqual(user["shop_city"], "Bengaluru")
+
 
 if __name__ == "__main__":
     unittest.main()

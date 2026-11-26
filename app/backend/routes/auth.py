@@ -686,10 +686,84 @@ def register():
     terms_version = payload.get("terms_version") or "2026.11"
     privacy_version = payload.get("privacy_version") or "2026.11"
     terms_consented_at = payload.get("terms_consented_at") or now_iso()
+
+    # Structured personal address fields
+    country = _registration_text(payload.get("country"), "country", 100)
+    state = _registration_text(payload.get("state"), "state", 100)
+    district = _registration_text(payload.get("district"), "district", 100)
+    taluk = _registration_text(payload.get("taluk"), "taluk", 100)
+    city = _registration_text(payload.get("city"), "city", 100)
+    street = _registration_text(payload.get("street"), "street", 200)
+    building = _registration_text(payload.get("building"), "building", 200)
+    landmark = _registration_text(payload.get("landmark"), "landmark", 200)
+    postal_code = _registration_text(payload.get("postal_code") or payload.get("pincode"), "postal_code", 30)
+
+    # Coordinates & coverage status
+    lat = payload.get("latitude")
+    lng = payload.get("longitude")
+    accuracy = payload.get("location_accuracy")
+    try:
+        latitude = float(lat) if lat is not None and str(lat).strip() != "" and -90 <= float(lat) <= 90 else None
+    except (ValueError, TypeError):
+        latitude = None
+    try:
+        longitude = float(lng) if lng is not None and str(lng).strip() != "" and -180 <= float(lng) <= 180 else None
+    except (ValueError, TypeError):
+        longitude = None
+    try:
+        location_accuracy = float(accuracy) if accuracy is not None and str(accuracy).strip() != "" else None
+    except (ValueError, TypeError):
+        location_accuracy = None
+    coverage_status = _registration_text(payload.get("coverage_status"), "coverage_status", 50) or "unknown"
+
+    shop_data = {}
+    if role == "vendor":
+        shop_name = _registration_text(payload.get("shop_name"), "shop_name", 200)
+        shop_country = _registration_text(payload.get("shop_country"), "shop_country", 100) or country
+        shop_state = _registration_text(payload.get("shop_state"), "shop_state", 100) or state
+        shop_district = _registration_text(payload.get("shop_district"), "shop_district", 100) or district
+        shop_taluk = _registration_text(payload.get("shop_taluk"), "shop_taluk", 100) or taluk
+        shop_city = _registration_text(payload.get("shop_city"), "shop_city", 100) or city
+        shop_street = _registration_text(payload.get("shop_street"), "shop_street", 200) or street
+        shop_building = _registration_text(payload.get("shop_building"), "shop_building", 200) or building
+        shop_landmark = _registration_text(payload.get("shop_landmark"), "shop_landmark", 200) or landmark
+        shop_postal_code = _registration_text(payload.get("shop_postal_code"), "shop_postal_code", 30) or postal_code
+        shop_lat = payload.get("shop_latitude")
+        shop_lng = payload.get("shop_longitude")
+        try:
+            shop_latitude = float(shop_lat) if shop_lat is not None and str(shop_lat).strip() != "" and -90 <= float(shop_lat) <= 90 else latitude
+        except (ValueError, TypeError):
+            shop_latitude = latitude
+        try:
+            shop_longitude = float(shop_lng) if shop_lng is not None and str(shop_lng).strip() != "" and -180 <= float(shop_lng) <= 180 else longitude
+        except (ValueError, TypeError):
+            shop_longitude = longitude
+        shop_address = _registration_text(payload.get("shop_address"), "shop_address", 500) or ", ".join(filter(None, [shop_building, shop_street, shop_landmark, shop_city, shop_district, shop_state, shop_postal_code, shop_country]))
+        shop_data = {
+            "shop_name": shop_name,
+            "shop_country": shop_country,
+            "shop_state": shop_state,
+            "shop_district": shop_district,
+            "shop_taluk": shop_taluk,
+            "shop_city": shop_city,
+            "shop_street": shop_street,
+            "shop_building": shop_building,
+            "shop_landmark": shop_landmark,
+            "shop_postal_code": shop_postal_code,
+            "shop_latitude": shop_latitude,
+            "shop_longitude": shop_longitude,
+            "shop_address": shop_address,
+        }
+
     data = {"email": email, "username": username, "password_hash": hash_password(password),
             "full_name": _registration_text(payload.get("full_name"), "full_name", 200), "role": role,
             "phone": _registration_text(payload.get("phone"), "phone", 40), "city_id": city_id, "is_suspended": False,
-            "terms_version": terms_version, "privacy_version": privacy_version, "terms_consented_at": terms_consented_at}
+            "country": country, "state": state, "district": district, "taluk": taluk, "city": city,
+            "street": street, "building": building, "landmark": landmark, "postal_code": postal_code,
+            "latitude": latitude, "longitude": longitude, "location_accuracy": location_accuracy,
+            "coverage_status": coverage_status,
+            "terms_version": terms_version, "privacy_version": privacy_version, "terms_consented_at": terms_consented_at,
+            **shop_data}
     user = safe_delete_fields(_create_account_atomic(data, requires_otp=True, registration_proof=payload.get("registration_proof")), "password_hash")
     token = create_token(user["uid"], role)
     return jsonify({"success": True, "access_token": token, "token": token, "user": user}), 201

@@ -7,7 +7,7 @@ from flask import Blueprint, g, jsonify, request
 from google.cloud.firestore_v1.base_query import FieldFilter
 
 from auth_utils import require_role
-from db import CUSTOMER_ORDERS, SHOP_ITEMS, USERS, NOTIFICATIONS, col, db, doc, now_iso, to_dict
+from db import CUSTOMER_ORDERS, SHOP_ITEMS, USERS, NOTIFICATIONS, KHATA_LEDGERS, KHATA_TRANSACTIONS, col, db, doc, now_iso, to_dict
 from routes.khata import KhataError, _khata_error, _payload, _identifier, _text, _money_paise
 from notification_delivery import notification_data, deliver_push
 from routes.measurement import FIELDS as UNIT_FIELDS, metadata, explicit, acknowledge
@@ -341,29 +341,66 @@ def confirm_cash_payment(order_id):
         if order.get("vendor_id") != g.user_id:
             raise KhataError("Not your order", 403)
         guard_order_mutation(tx, order, lookup=doc)
-        if order.get("payment_method") != "cash":
+        if order.get("payment_method") not in {"cash", "khata", "credit"}:
             raise KhataError("Online payments require provider verification", 409)
         if order.get("status") in {"cancelled", "rejected"} or order.get("refund_status"):
             raise KhataError("Order is no longer payable", 409)
         if order.get("payment_status") == "paid":
-            return None
+            return None, order.get("receipt_number")
         amount = _money_paise(order.get("total_price"), allow_zero=True)
         if amount == 0:
             if order.get("payment_exempt") is not True:
                 raise KhataError("Zero payment requires a verified order discount", 409)
             tx.update(ref, legacy_patch(order, {"payment_status": "paid", "partial_amount_paid": 0, "due_amount": 0,
                             "updated_at": now_iso()}))
-            return None
-        cash_writes = cash_collection_plan(tx, order, lookup=doc, collection=col)
+            return None, None
         timestamp = now_iso()
+        receipt_no = f"REC-{timestamp[:7].replace('-', '')}-{ref.id[:6].upper()}"
+        khata_ledger_id = order.get("khata_ledger_id")
+        ledger_ref = None
+        ledger_data = None
+        current_bal = None
+        new_bal = None
+        if khata_ledger_id:
+            ledger_ref = doc(KHATA_LEDGERS, khata_ledger_id)
+            ledger_snap = ledger_ref.get(transaction=tx)
+            if ledger_snap.exists:
+                ledger_data = ledger_snap.to_dict() or {}
+                current_bal = _money_paise(ledger_data.get("balance", 0), allow_zero=True)
+                new_bal = max(0, current_bal - amount)
+        cash_writes = cash_collection_plan(tx, order, lookup=doc, collection=col)
+
+        if ledger_ref and ledger_data is not None:
+            tx.update(ledger_ref, {"balance": new_bal / 100, "updated_at": timestamp})
+            pay_txn_ref = col(KHATA_TRANSACTIONS).document()
+            order_ref_text = order.get("order_reference") or ref.id
+            tx.create(pay_txn_ref, {
+                "ledger_id": khata_ledger_id,
+                "vendor_id": order.get("vendor_id"),
+                "customer_id": order.get("customer_id"),
+                "type": "debit",
+                "amount": amount / 100,
+                "order_id": ref.id,
+                "order_reference": order_ref_text,
+                "receipt_number": receipt_no,
+                "description": f"Cash payment for Order #{order_ref_text}",
+                "payment_method": "cash",
+                "status": "confirmed",
+                "recorded_by": g.user_id,
+                "created_at": timestamp,
+                "previous_balance": current_bal / 100,
+                "new_balance": new_bal / 100,
+            })
         tx.update(ref, legacy_patch(order, {"payment_status": "paid", "partial_amount_paid": amount / 100,
-            "due_amount": 0, "paid_at": timestamp, "payment_confirmed_by": g.user_id, "updated_at": timestamp}))
+            "due_amount": 0, "paid_at": timestamp, "payment_confirmed_by": g.user_id, "receipt_number": receipt_no, "updated_at": timestamp}))
         for batch_ref, batch_changes in cash_writes:
             tx.set(batch_ref, batch_changes, merge=True)
         event = notification_data(order["customer_id"], "order_payment", "Cash payment confirmed",
-            f"The shop confirmed INR {amount / 100:.2f} received.", ref.id)
+            f"The shop confirmed receipt of INR {amount / 100:.2f} (Receipt #{receipt_no}).", ref.id)
         tx.set(col(NOTIFICATIONS).document(), event)
-        return event
+        return event, receipt_no
 
-    deliver_push(confirm(db().transaction()), lookup=doc)
-    return jsonify({"ok": True})
+    event, receipt_no = confirm(db().transaction())
+    if event:
+        deliver_push(event, lookup=doc)
+    return jsonify({"ok": True, "receipt_number": receipt_no})

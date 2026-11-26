@@ -262,6 +262,40 @@ class RequestedWorkflowsTests(unittest.TestCase):
         for _ in range(4):
             self.assertEqual(self.call(f"/chat/rooms/{room}/messages", {"text": "Reply"}, user="other_customer").status_code, 201)
 
+    def test_order_reference_generation_and_cash_confirmation_receipt(self):
+        response = self.call("/orders/batch", {"payment_method": "cash", "items": [{"item_id": "item", "quantity": 1}]}, user="customer")
+        self.assertEqual(response.status_code, 201)
+        order_ref = response.json.get("order_reference")
+        self.assertIsNotNone(order_ref)
+        self.assertTrue(order_ref.startswith("SHOP-"))
+        order_id = response.json["order_id"]
+        saved_order = self.store.data[(storage.CUSTOMER_ORDERS, order_id)]
+        self.assertEqual(saved_order["order_reference"], order_ref)
+
+        confirm_resp = self.call(f"/vendors/orders/{order_id}/payment/confirm", user="vendor")
+        self.assertEqual(confirm_resp.status_code, 200)
+        self.assertTrue(confirm_resp.json["ok"])
+        receipt_no = confirm_resp.json.get("receipt_number")
+        self.assertIsNotNone(receipt_no)
+        self.assertTrue(receipt_no.startswith("REC-"))
+
+    def test_khata_order_auto_ledger_and_cash_reconciliation(self):
+        # Order with khata payment auto initializes ledger if requested and records credit transaction
+        resp = self.call("/orders/batch", {"payment_method": "khata", "auto_open_ledger": True, "items": [{"item_id": "item", "quantity": 1}]}, user="other_customer")
+        self.assertEqual(resp.status_code, 201)
+        order_id = resp.json["order_id"]
+        order = self.store.data[(storage.CUSTOMER_ORDERS, order_id)]
+        self.assertIsNotNone(order.get("khata_ledger_id"))
+        self.assertEqual(order.get("payment_method"), "khata")
+
+        # Confirming cash payment updates khata balance and records debit receipt
+        confirm_resp = self.call(f"/vendors/orders/{order_id}/payment/confirm", user="vendor")
+        self.assertEqual(confirm_resp.status_code, 200)
+        self.assertTrue(confirm_resp.json["ok"])
+        receipt_no = confirm_resp.json.get("receipt_number")
+        self.assertIsNotNone(receipt_no)
+        self.assertTrue(receipt_no.startswith("REC-"))
+
 
 if __name__ == "__main__":
     unittest.main()
