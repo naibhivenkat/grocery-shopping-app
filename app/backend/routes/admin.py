@@ -15,8 +15,9 @@ from db import (
     to_dict,
     NOTIFICATIONS,
     SUPPORT_TICKETS,
-    SHOP_ITEMS,
-    APP_SETTINGS
+    APP_SETTINGS,
+    KHATA_LEDGERS,
+    KHATA_TRANSACTIONS
 )
 from notification_delivery import deliver_push
 from flask import Blueprint, jsonify, request, g
@@ -134,18 +135,31 @@ def _existing_update(collection, identifier, changes):
 
 
 def _users_by_role(role: str, include_suspended: bool = False):
-    query = col(USERS).where(filter=FieldFilter("role", "==", role))
-    users = [_safe_user(d) for d in query.stream()]
-    if include_suspended and role == "vendor":
-        suspended_query = col(USERS).where(
-            filter=FieldFilter("suspended_role", "==", "vendor")
-        )
-        existing = {u.get("uid") for u in users}
-        users.extend(
-            _safe_user(d)
-            for d in suspended_query.stream()
-            if d.id not in existing
-        )
+    target_roles = [role]
+    if role == "vendor":
+        target_roles = ["vendor", "shop_owner", "seller", "merchant"]
+    elif role == "service":
+        target_roles = ["service", "provider"]
+
+    users = []
+    seen = set()
+
+    for r in target_roles:
+        query = col(USERS).where(filter=FieldFilter("role", "==", r))
+        for d in query.stream():
+            if d.id not in seen:
+                seen.add(d.id)
+                users.append(_safe_user(d))
+
+    if include_suspended:
+        for r in target_roles:
+            suspended_query = col(USERS).where(
+                filter=FieldFilter("suspended_role", "==", r)
+            )
+            for d in suspended_query.stream():
+                if d.id not in seen:
+                    seen.add(d.id)
+                    users.append(_safe_user(d))
     return users
 
 
@@ -259,13 +273,60 @@ def get_stats():
 @admin_bp.get("/admin/vendors")
 @require_role("admin", "super_admin")
 def list_vendors():
+    search = (request.args.get("search") or request.args.get("q") or "").strip().lower()
+    status_filter = (request.args.get("status") or "").strip().lower()
+
     vendors = _users_by_role("vendor", include_suspended=True)
+    formatted = []
     for v in vendors:
         v.pop("password_hash", None)
-        v["id"] = v.get("uid")
-        v["role"] = v.get("role") or "vendor"
-        v["is_suspended"] = bool(v.get("is_suspended"))
-    return jsonify(vendors)
+        uid = v.get("uid")
+        is_suspended = bool(v.get("is_suspended", False))
+
+        full_name = v.get("full_name") or v.get("name") or v.get("username") or v.get("shop_name") or "Vendor"
+        shop_name = v.get("shop_name") or ""
+        email = v.get("email") or ""
+        phone = v.get("phone") or ""
+
+        if status_filter == "active" and is_suspended:
+            continue
+        if status_filter == "suspended" and not is_suspended:
+            continue
+
+        if search:
+            searchable = f"{full_name} {shop_name} {email} {phone} {uid}".lower()
+            if search not in searchable:
+                continue
+
+        record = {
+            **v,
+            "id": uid,
+            "uid": uid,
+            "full_name": full_name,
+            "shop_name": shop_name,
+            "email": email,
+            "phone": phone,
+            "role": "vendor",
+            "is_suspended": is_suspended,
+            "shop_address": v.get("shop_address") or v.get("address") or "",
+            "country": v.get("country") or v.get("shop_country") or "",
+            "state": v.get("state") or v.get("shop_state") or "",
+            "district": v.get("district") or v.get("shop_district") or "",
+            "taluk": v.get("taluk") or v.get("shop_taluk") or "",
+            "city": v.get("city") or v.get("shop_city") or v.get("city_id") or "",
+            "postal_code": v.get("postal_code") or v.get("shop_postal_code") or "",
+            "latitude": v.get("latitude") if v.get("latitude") is not None else v.get("shop_latitude"),
+            "longitude": v.get("longitude") if v.get("longitude") is not None else v.get("shop_longitude"),
+            "accuracy_meters": v.get("accuracy_meters"),
+            "coverage_status": v.get("coverage_status") or "covered",
+            "created_at": v.get("created_at") or "",
+            "verification_status": v.get("verification_status") or ("verified" if not is_suspended else "unverified"),
+            "shop_application_status": v.get("shop_application_status") or "approved",
+        }
+        formatted.append(record)
+
+    formatted.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
+    return jsonify(formatted)
 
 
 
@@ -281,25 +342,46 @@ def get_vendor(vendor_id):
 
     vendor = to_dict(snapshot)
 
+    valid_roles = {"vendor", "shop_owner", "seller", "merchant"}
     if (
-        vendor.get("role") != "vendor"
-        and vendor.get("suspended_role") != "vendor"
+        vendor.get("role") not in valid_roles
+        and vendor.get("suspended_role") not in valid_roles
     ):
         return jsonify({
             "detail": "Vendor not found",
         }), 404
 
     vendor.pop("password_hash", None)
+    is_suspended = bool(vendor.get("is_suspended", False))
+    full_name = vendor.get("full_name") or vendor.get("name") or vendor.get("username") or vendor.get("shop_name") or "Vendor"
+    shop_name = vendor.get("shop_name") or ""
+    email = vendor.get("email") or ""
+    phone = vendor.get("phone") or ""
 
     return jsonify({
+        **vendor,
+        "id": vendor.get("uid", snapshot.id),
         "uid": vendor.get("uid", snapshot.id),
-        "full_name": vendor.get("full_name", ""),
-        "email": vendor.get("email", ""),
-        "phone": vendor.get("phone", ""),
+        "full_name": full_name,
+        "shop_name": shop_name,
+        "email": email,
+        "phone": phone,
         "role": "vendor",
-        "is_suspended": bool(
-            vendor.get("is_suspended", False),
-        ),
+        "is_suspended": is_suspended,
+        "shop_address": vendor.get("shop_address") or vendor.get("address") or "",
+        "country": vendor.get("country") or vendor.get("shop_country") or "",
+        "state": vendor.get("state") or vendor.get("shop_state") or "",
+        "district": vendor.get("district") or vendor.get("shop_district") or "",
+        "taluk": vendor.get("taluk") or vendor.get("shop_taluk") or "",
+        "city": vendor.get("city") or vendor.get("shop_city") or vendor.get("city_id") or "",
+        "postal_code": vendor.get("postal_code") or vendor.get("shop_postal_code") or "",
+        "latitude": vendor.get("latitude") if vendor.get("latitude") is not None else vendor.get("shop_latitude"),
+        "longitude": vendor.get("longitude") if vendor.get("longitude") is not None else vendor.get("shop_longitude"),
+        "accuracy_meters": vendor.get("accuracy_meters"),
+        "coverage_status": vendor.get("coverage_status") or "covered",
+        "created_at": vendor.get("created_at") or "",
+        "verification_status": vendor.get("verification_status") or ("verified" if not is_suspended else "unverified"),
+        "shop_application_status": vendor.get("shop_application_status") or "approved",
     })
 
 @admin_bp.put("/admin/vendors/<vendor_id>")
@@ -609,6 +691,12 @@ def send_notification():
     elif target in ("admin", "admins"):
         users_query = users_query.where(
             filter=FieldFilter("role", "in", ["admin", "super_admin"])
+        )
+
+    # Service Providers
+    elif target in ("service", "services", "provider", "providers"):
+        users_query = users_query.where(
+            filter=FieldFilter("role", "==", "service")
         )
 
     # All users
@@ -953,23 +1041,45 @@ def get_maintenance_status():
 @require_role("admin", "super_admin")
 def get_recent_orders():
     try:
-
-        docs = (
-            col(CUSTOMER_ORDERS)
-            .order_by("created_at", direction="DESCENDING")
-            .limit(20)
-            .stream()
-        )
+        query = col(CUSTOMER_ORDERS)
+        if hasattr(query, "order_by"):
+            query = query.order_by("created_at", direction="DESCENDING")
+        if hasattr(query, "limit"):
+            query = query.limit(20)
+        docs = list(query.stream())
 
         orders = []
+        customer_cache = {}
 
         for d in docs:
             data = d.to_dict() or {}
+            cust_id = data.get("customer_id")
+
+            # Determine customer_name with safe fallback
+            cust_name = data.get("customer_name")
+            if not cust_name:
+                delivery = data.get("delivery_address") or data.get("address")
+                if isinstance(delivery, dict) and delivery.get("name"):
+                    cust_name = delivery.get("name")
+            if not cust_name and cust_id:
+                if cust_id not in customer_cache:
+                    c_snap = doc(USERS, cust_id).get()
+                    c_data = c_snap.to_dict() or {} if c_snap.exists else {}
+                    customer_cache[cust_id] = (
+                        c_data.get("full_name")
+                        or c_data.get("name")
+                        or c_data.get("username")
+                        or f"Customer ({cust_id[:6]})"
+                    )
+                cust_name = customer_cache.get(cust_id)
+            if not cust_name:
+                cust_name = "Customer"
 
             orders.append({
                 "id": d.id,
                 "uid": d.id,
-                "customer_id": data.get("customer_id"),
+                "customer_id": cust_id,
+                "customer_name": cust_name,
                 "vendor_id": data.get("vendor_id"),
                 "vendor_name": data.get("vendor_name", ""),
                 "item_name": data.get("item_name", ""),
@@ -986,3 +1096,235 @@ def get_recent_orders():
         return jsonify({
             "error": str(e)
         }), 500
+
+
+# =====================================================================
+# Service Providers Management
+# =====================================================================
+
+@admin_bp.get("/admin/service-providers")
+@require_role("admin", "super_admin")
+def list_service_providers():
+    search = (request.args.get("search") or request.args.get("q") or "").strip().lower()
+    status_filter = (request.args.get("status") or "").strip().lower()
+
+    providers = _users_by_role("service", include_suspended=True)
+    formatted = []
+
+    for p in providers:
+        p.pop("password_hash", None)
+        uid = p.get("uid")
+        is_suspended = bool(p.get("is_suspended", False))
+
+        if status_filter == "active" and is_suspended:
+            continue
+        if status_filter == "suspended" and not is_suspended:
+            continue
+
+        full_name = p.get("full_name") or p.get("name") or p.get("username") or "Service Provider"
+        email = p.get("email") or ""
+        phone = p.get("phone") or ""
+
+        # Fetch provider profile details if available
+        profile_snap = doc("provider_profiles", uid).get()
+        profile_data = profile_snap.to_dict() or {} if profile_snap.exists else {}
+
+        categories = profile_data.get("service_category_ids") or []
+        location = profile_data.get("location") or p.get("city_id") or ""
+        is_active = profile_data.get("is_active", True) if not is_suspended else False
+
+        if search:
+            searchable = f"{full_name} {email} {phone} {uid} {' '.join(categories)} {location}".lower()
+            if search not in searchable:
+                continue
+
+        record = {
+            **p,
+            "id": uid,
+            "uid": uid,
+            "full_name": full_name,
+            "email": email,
+            "phone": phone,
+            "role": "service",
+            "is_suspended": is_suspended,
+            "is_active": is_active,
+            "service_category_ids": categories,
+            "location": location,
+            "working_schedule": profile_data.get("working_schedule"),
+            "created_at": p.get("created_at") or "",
+            "verification_status": "verified" if not is_suspended else "suspended",
+        }
+        formatted.append(record)
+
+    formatted.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
+    return jsonify(formatted)
+
+
+@admin_bp.get("/admin/service-providers/<provider_id>")
+@require_role("admin", "super_admin")
+def get_service_provider(provider_id):
+    snapshot = doc(USERS, provider_id).get()
+    if not snapshot.exists:
+        return jsonify({"detail": "Service provider not found"}), 404
+
+    user = to_dict(snapshot)
+    if user.get("role") != "service" and user.get("suspended_role") != "service":
+        return jsonify({"detail": "Service provider not found"}), 404
+
+    user.pop("password_hash", None)
+    is_suspended = bool(user.get("is_suspended", False))
+
+    profile_snap = doc("provider_profiles", provider_id).get()
+    profile_data = profile_snap.to_dict() or {} if profile_snap.exists else {}
+
+    return jsonify({
+        **user,
+        "id": provider_id,
+        "uid": provider_id,
+        "full_name": user.get("full_name") or user.get("name") or user.get("username") or "Service Provider",
+        "email": user.get("email", ""),
+        "phone": user.get("phone", ""),
+        "role": "service",
+        "is_suspended": is_suspended,
+        "is_active": profile_data.get("is_active", True) if not is_suspended else False,
+        "service_category_ids": profile_data.get("service_category_ids", []),
+        "location": profile_data.get("location") or user.get("city_id") or "",
+        "working_schedule": profile_data.get("working_schedule"),
+        "created_at": user.get("created_at", ""),
+        "verification_status": "verified" if not is_suspended else "suspended",
+    })
+
+
+@admin_bp.put("/admin/service-providers/<provider_id>/status")
+@require_role("admin", "super_admin")
+def update_service_provider_status(provider_id):
+    payload = _payload()
+    is_suspended = payload.get("is_suspended")
+    if is_suspended is not None and not isinstance(is_suspended, bool):
+        raise KhataError("is_suspended must be a boolean", 422)
+
+    changes = {}
+    if is_suspended is not None:
+        changes["is_suspended"] = is_suspended
+
+    if not changes:
+        raise KhataError("Provide status fields to update", 422)
+
+    _mutate_user(provider_id, changes, action="Update Service Provider Status")
+    return jsonify({"success": True, "ok": True})
+
+
+# =====================================================================
+# Read-Only Khata Admin Monitoring
+# =====================================================================
+
+@admin_bp.get("/admin/khata/ledgers")
+@require_role("admin", "super_admin")
+def admin_list_khata_ledgers():
+    search = (request.args.get("search") or request.args.get("q") or "").strip().lower()
+    vendor_id = request.args.get("vendor_id")
+    customer_id = request.args.get("customer_id")
+    status_filter = request.args.get("status")
+
+    query = col(KHATA_LEDGERS)
+    if vendor_id:
+        query = query.where(filter=FieldFilter("vendor_id", "==", vendor_id))
+    if customer_id:
+        query = query.where(filter=FieldFilter("customer_id", "==", customer_id))
+
+    ledgers = [to_dict(snap) for snap in query.stream()]
+    user_cache = {}
+
+    def get_name(uid, is_vendor):
+        if not uid:
+            return ""
+        if uid not in user_cache:
+            snap = doc(USERS, uid).get()
+            data = snap.to_dict() or {} if snap.exists else {}
+            user_cache[uid] = (
+                (data.get("shop_name") if is_vendor else None)
+                or data.get("full_name")
+                or data.get("username")
+                or data.get("name")
+                or ("Shop" if is_vendor else "Customer")
+            )
+        return user_cache[uid]
+
+    results = []
+    for ledger in ledgers:
+        lid = ledger.get("uid") or ledger.get("id")
+        v_id = ledger.get("vendor_id")
+        c_id = ledger.get("customer_id")
+        v_name = ledger.get("vendor_name") or get_name(v_id, True)
+        c_name = ledger.get("customer_name") or get_name(c_id, False)
+        status = ledger.get("status") or "active"
+
+        if status_filter and status != status_filter:
+            continue
+
+        if search:
+            searchable = f"{lid} {v_name} {c_name} {v_id} {c_id}".lower()
+            if search not in searchable:
+                continue
+
+        results.append({
+            "id": lid,
+            "uid": lid,
+            "vendor_id": v_id,
+            "vendor_name": v_name,
+            "customer_id": c_id,
+            "customer_name": c_name,
+            "balance": float(ledger.get("balance", 0.0)),
+            "status": status,
+            "total_credit": float(ledger.get("total_credit", 0.0)),
+            "total_debit": float(ledger.get("total_debit", 0.0)),
+            "created_at": ledger.get("created_at") or "",
+            "updated_at": ledger.get("updated_at") or "",
+        })
+
+    results.sort(key=lambda x: str(x.get("updated_at") or x.get("created_at") or ""), reverse=True)
+    return jsonify(results)
+
+
+@admin_bp.get("/admin/khata/ledgers/<ledger_id>")
+@require_role("admin", "super_admin")
+def admin_get_khata_ledger(ledger_id):
+    clean_id = _identifier(ledger_id, "ledger_id")
+    snap = doc(KHATA_LEDGERS, clean_id).get()
+    if not snap.exists:
+        return jsonify({"detail": "Ledger not found"}), 404
+
+    ledger = to_dict(snap)
+    v_id = ledger.get("vendor_id")
+    c_id = ledger.get("customer_id")
+
+    v_snap = doc(USERS, v_id).get() if v_id else None
+    v_data = v_snap.to_dict() or {} if v_snap and v_snap.exists else {}
+    v_name = v_data.get("shop_name") or v_data.get("full_name") or "Shop"
+
+    c_snap = doc(USERS, c_id).get() if c_id else None
+    c_data = c_snap.to_dict() or {} if c_snap and c_snap.exists else {}
+    c_name = c_data.get("full_name") or c_data.get("name") or "Customer"
+
+    return jsonify({
+        **ledger,
+        "id": clean_id,
+        "uid": clean_id,
+        "vendor_name": v_name,
+        "customer_name": c_name,
+        "balance": float(ledger.get("balance", 0.0)),
+    })
+
+
+@admin_bp.get("/admin/khata/ledgers/<ledger_id>/transactions")
+@require_role("admin", "super_admin")
+def admin_list_khata_transactions(ledger_id):
+    clean_id = _identifier(ledger_id, "ledger_id")
+    snap = doc(KHATA_LEDGERS, clean_id).get()
+    if not snap.exists:
+        return jsonify({"detail": "Ledger not found"}), 404
+
+    query = col(KHATA_TRANSACTIONS).where(filter=FieldFilter("ledger_id", "==", clean_id))
+    txns = [to_dict(d) for d in query.stream()]
+    txns.sort(key=lambda item: str(item.get("created_at") or ""))
+    return jsonify(txns)

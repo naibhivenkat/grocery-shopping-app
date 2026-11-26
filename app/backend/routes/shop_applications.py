@@ -276,6 +276,20 @@ def apply():
 @require_role('admin', 'super_admin')
 def applications():
     items = [to_dict(snapshot) for snapshot in col(APPLICATIONS).stream()]
+    user_cache = {}
+    for item in items:
+        app_id = item.get('applicant_id') or item.get('uid')
+        if app_id and (not item.get('applicant_name') or not item.get('applicant_email')):
+            if app_id not in user_cache:
+                u_snap = doc(USERS, app_id).get()
+                user_cache[app_id] = u_snap.to_dict() or {} if u_snap.exists else {}
+            u_data = user_cache[app_id]
+            if not item.get('applicant_name'):
+                item['applicant_name'] = u_data.get('full_name') or u_data.get('username') or u_data.get('name') or ''
+            if not item.get('applicant_email'):
+                item['applicant_email'] = u_data.get('email') or ''
+            if not item.get('phone') and u_data.get('phone'):
+                item['phone'] = u_data.get('phone')
     items.sort(key=lambda value: value.get('updated_at') or '', reverse=True)
     return jsonify(items)
 
