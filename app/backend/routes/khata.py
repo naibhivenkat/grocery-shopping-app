@@ -347,6 +347,11 @@ def record_transaction():
         timestamp = now_iso()
         data["created_at"] = timestamp
         data["status"] = "confirmed" if is_vendor else "pending"
+        data["previous_balance"] = balance / 100
+        data["new_balance"] = updated / 100
+        if txn_type in {"debit", "settlement"} and is_vendor:
+            data["receipt_number"] = f"REC-{timestamp[:7].replace('-', '')}-{txn_ref.id[:6].upper()}"
+        data["notes"] = description
         transaction.set(txn_ref, data)
         if is_vendor:
             transaction.set(ledger_ref, {"balance": updated / 100, "status": "active", "updated_at": timestamp}, merge=True)
@@ -399,6 +404,10 @@ def _moderate_payment(transaction_id, approve):
             raise KhataError("Payment exceeds current outstanding balance", 409)
         timestamp = now_iso()
         changes = {"status": wanted, "reviewed_by": g.user_id, "reviewed_at": timestamp}
+        if approve:
+            changes["previous_balance"] = balance / 100
+            changes["new_balance"] = (balance - amount) / 100
+            changes["receipt_number"] = f"REC-{timestamp[:7].replace('-', '')}-{txn_ref.id[:6].upper()}"
         tx.set(txn_ref, changes, merge=True)
         if approve:
             tx.set(ledger_ref, {"balance": (balance - amount) / 100, "status": "active", "updated_at": timestamp}, merge=True)
@@ -442,10 +451,42 @@ def settle_ledger(ledger_id):
         balance = _money_paise(ledger.get("balance", 0), allow_zero=True)
         timestamp = now_iso()
         if balance:
-            transaction.set(txn_ref, {"ledger_id": ledger_id, "vendor_id": ledger.get("vendor_id"),
-                "customer_id": ledger.get("customer_id"), "type": "settlement", "amount": balance / 100,
-                "description": "Ledger settled", "status": "confirmed", "payment_method": None, "recorded_by": g.user_id, "created_at": timestamp})
+            receipt_no = f"REC-{timestamp[:7].replace('-', '')}-{txn_ref.id[:6].upper()}"
+            transaction.set(txn_ref, {
+                "ledger_id": ledger_id,
+                "vendor_id": ledger.get("vendor_id"),
+                "customer_id": ledger.get("customer_id"),
+                "type": "settlement",
+                "amount": balance / 100,
+                "description": "Ledger settled",
+                "status": "confirmed",
+                "payment_method": "cash",
+                "recorded_by": g.user_id,
+                "created_at": timestamp,
+                "previous_balance": balance / 100,
+                "new_balance": 0.0,
+                "receipt_number": receipt_no,
+            })
         transaction.set(ledger_ref, {"balance": 0.0, "status": "settled", "updated_at": timestamp}, merge=True)
-        return {"ok": True}
+        return {"ok": True, "receipt_number": f"REC-{timestamp[:7].replace('-', '')}-{txn_ref.id[:6].upper()}" if balance else None}
 
     return jsonify(_settle(db().transaction()))
+
+
+@khata_bp.get("/khata/receipts/<receipt_id>")
+@require_role("vendor", "customer", "service")
+def get_khata_receipt(receipt_id):
+    clean_id = _identifier(receipt_id, "receipt_id")
+    ref = doc(KHATA_TRANSACTIONS, clean_id)
+    snap = ref.get()
+    if not snap.exists:
+        query = col(KHATA_TRANSACTIONS).where(filter=FieldFilter("receipt_number", "==", clean_id)).limit(1).stream()
+        snap = next(iter(query), None)
+    if snap is None or not snap.exists:
+        raise KhataError("Receipt not found", 404)
+    data = snap.to_dict() or {}
+    if g.user_id not in {data.get("vendor_id"), data.get("customer_id")}:
+        raise KhataError("Not your receipt", 403)
+    res = to_dict(snap)
+    res["id"] = snap.id
+    return jsonify(res)

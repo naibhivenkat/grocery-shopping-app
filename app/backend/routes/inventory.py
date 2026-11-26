@@ -102,3 +102,51 @@ def low_stock():
         if stock <= threshold:
             low.append(_inventory_shape(d))
     return jsonify(low)
+
+
+@inventory_bp.put("/inventory/<item_id>/availability")
+@require_role("vendor")
+def update_availability(item_id):
+    payload = _payload()
+    is_available = bool(payload.get("is_available", True))
+    ref = doc(SHOP_ITEMS, _identifier(item_id, "item_id"))
+    snap = ref.get()
+    if not snap.exists:
+        raise KhataError("Item not found", 404)
+    if (snap.to_dict() or {}).get("vendor_id") != g.user_id:
+        raise KhataError("Not your item", 403)
+    timestamp = now_iso()
+    ref.update({"is_available": is_available, "updated_at": timestamp})
+    return jsonify({"ok": True, "item_id": item_id, "is_available": is_available})
+
+
+@inventory_bp.post("/inventory/bulk-availability")
+@require_role("vendor")
+def bulk_availability():
+    payload = _payload()
+    items = payload.get("items")
+    item_ids = payload.get("item_ids")
+    is_available_global = payload.get("is_available")
+
+    if item_ids is not None and isinstance(item_ids, list):
+        is_avail = bool(is_available_global if is_available_global is not None else True)
+        prepared = [(_identifier(i, "item_id"), is_avail) for i in item_ids]
+    elif items is not None and isinstance(items, list):
+        prepared = [(_identifier(it.get("item_id"), "item_id"), bool(it.get("is_available", True)))
+                    for it in items if isinstance(it, dict)]
+    else:
+        raise KhataError("items or item_ids list required", 400)
+
+    if not 1 <= len(prepared) <= 100:
+        raise KhataError("1 to 100 items allowed per batch", 400)
+
+    timestamp = now_iso()
+    updated_count = 0
+    for ident, avail in prepared:
+        ref = doc(SHOP_ITEMS, ident)
+        snap = ref.get()
+        if snap.exists and (snap.to_dict() or {}).get("vendor_id") == g.user_id:
+            ref.update({"is_available": avail, "updated_at": timestamp})
+            updated_count += 1
+
+    return jsonify({"ok": True, "updated": updated_count})

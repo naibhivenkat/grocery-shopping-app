@@ -35,7 +35,8 @@ def _validate_auth_json():
     if not isinstance(payload, dict):
         return jsonify({"detail": "JSON object required"}), 422
     fields = {"email", "username", "password", "new_password", "full_name",
-              "role", "phone", "city_id", "otp", "id_token", "registration_proof"}
+              "role", "phone", "city_id", "otp", "id_token", "registration_proof",
+              "terms_version", "privacy_version", "terms_consented_at"}
     if any(value is not None and (not isinstance(value, str) or len(value) > 4096)
            for key, value in payload.items() if key in fields):
         return jsonify({"detail": "Authentication fields must be strings"}), 422
@@ -70,6 +71,37 @@ def _find_user_by_username(username: str):
         .stream()
     )
     return next(iter(query), None)
+
+
+def _find_user_by_phone(phone: str):
+    raw = (phone or "").strip()
+    if not raw:
+        return None
+    # Try exact match first
+    query = col(USERS).where(filter=FieldFilter("phone", "==", raw)).limit(1).stream()
+    match = next(iter(query), None)
+    if match is not None:
+        return match
+
+    # Try normalized variants (+91, without spaces, 10-digit)
+    digits = re.sub(r"\D", "", raw)
+    if digits:
+        candidates = [digits]
+        if len(digits) == 10:
+            candidates.extend([f"+91{digits}", f"91{digits}", f"+{digits}"])
+        elif len(digits) > 10 and digits.startswith("91") and len(digits) == 12:
+            ten = digits[2:]
+            candidates.extend([ten, f"+91{ten}", f"+{digits}"])
+        elif not raw.startswith("+"):
+            candidates.append(f"+{digits}")
+
+        for cand in candidates:
+            if cand != raw:
+                q = col(USERS).where(filter=FieldFilter("phone", "==", cand)).limit(1).stream()
+                m = next(iter(q), None)
+                if m is not None:
+                    return m
+    return None
 
 
 def _normalize_role(role: str) -> str:
@@ -388,14 +420,16 @@ def verify_otp():
 @auth_bp.post("/login")
 def login():
     payload = request.get_json(silent=True) or {}
-    email = payload.get("email") or payload.get("username") or ""
+    identifier = payload.get("email") or payload.get("username") or payload.get("phone") or ""
     password = payload.get("password") or ""
-    if not email or not password:
-        return jsonify({"detail": "Email/username and password are required"}), 422
+    if not identifier or not password:
+        return jsonify({"detail": "Email/username/phone and password are required"}), 422
 
-    snapshot = _find_user_by_email(email)
+    snapshot = _find_user_by_email(identifier)
     if snapshot is None:
-        snapshot = _find_user_by_username(email)
+        snapshot = _find_user_by_username(identifier)
+    if snapshot is None:
+        snapshot = _find_user_by_phone(identifier)
     if snapshot is None:
         return jsonify({"detail": "Invalid credentials"}), 401
 
@@ -406,6 +440,23 @@ def login():
         return jsonify({"detail": "Invalid credentials"}), 401
 
     return _login_response(snapshot)
+
+
+@auth_bp.get("/auth/check-username")
+@auth_bp.get("/check-username")
+def check_username():
+    raw_user = (request.args.get("username") or "").strip().lower()
+    if not raw_user:
+        return jsonify({"available": False, "detail": "Username is required"}), 400
+    if not re.fullmatch(r"[a-z0-9_.-]{3,64}", raw_user) or not any(c.isalnum() for c in raw_user):
+        return jsonify({"available": False, "detail": "username must contain 3 to 64 letters, numbers, dots, hyphens or underscores"}), 400
+    snapshot = _find_user_by_username(raw_user)
+    if snapshot is not None:
+        return jsonify({"available": False, "username": raw_user})
+    reservation = _identifier_reservation("username", raw_user).get()
+    if reservation.exists:
+        return jsonify({"available": False, "username": raw_user})
+    return jsonify({"available": True, "username": raw_user})
 
 
 @auth_bp.post("/auth/forgot_password")
@@ -632,9 +683,13 @@ def register():
     if city_id is not None and (not isinstance(city_id, str) or len(city_id) > 200 or "/" in city_id):
         raise RegistrationError("city_id must be a valid identifier")
     role = _normalize_role(payload.get("role") or "customer")
+    terms_version = payload.get("terms_version") or "2026.11"
+    privacy_version = payload.get("privacy_version") or "2026.11"
+    terms_consented_at = payload.get("terms_consented_at") or now_iso()
     data = {"email": email, "username": username, "password_hash": hash_password(password),
             "full_name": _registration_text(payload.get("full_name"), "full_name", 200), "role": role,
-            "phone": _registration_text(payload.get("phone"), "phone", 40), "city_id": city_id, "is_suspended": False}
+            "phone": _registration_text(payload.get("phone"), "phone", 40), "city_id": city_id, "is_suspended": False,
+            "terms_version": terms_version, "privacy_version": privacy_version, "terms_consented_at": terms_consented_at}
     user = safe_delete_fields(_create_account_atomic(data, requires_otp=True, registration_proof=payload.get("registration_proof")), "password_hash")
     token = create_token(user["uid"], role)
     return jsonify({"success": True, "access_token": token, "token": token, "user": user}), 201
