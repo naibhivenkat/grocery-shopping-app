@@ -562,3 +562,59 @@ class OrderManagementIntegrationAcceptanceTests(unittest.TestCase):
         self.assertEqual(h.post(corr_path, {'status': 'confirmed', 'reason': 'Terminal'}, user='vendor').status_code, 409)
         # None of the rejected attempts mutated status_corrections
         self.assertFalse(h.row().get('status_corrections'))
+
+    def test_multi_item_batch_delivery_blocked_until_all_items_packed(self):
+        h = self._harness()
+        batch_res = h.batch([{'item_id': 'rice', 'quantity': 1}, {'item_id': 'milk', 'quantity': 2}])
+        self.assertEqual(batch_res.status_code, 201, batch_res.json)
+        order_ids = [k[1] for k in h.store.data if k[0] == 'customer_orders']
+        self.assertEqual(len(order_ids), 2)
+        first_id, second_id = order_ids[0], order_ids[1]
+
+        # Advance only the first item to packed; leave second item pending
+        for step, action in enumerate(('accept', 'start_preparing', 'mark_ready')):
+            res = h.post(
+                f'/vendors/orders/{first_id}/lifecycle-actions',
+                {'action': action, 'expected_revision': step, 'request_id': f'b1-{step}'},
+                user='vendor',
+            )
+            self.assertEqual(res.status_code, 200)
+
+        # Attempting final delivery while second item is pending must fail with 409
+        blocked = h.client.put(
+            f'/vendors/orders/{first_id}/status',
+            json={'status': 'delivered'},
+            headers={'Authorization': 'Bearer vendor'},
+        )
+        self.assertEqual(blocked.status_code, 409)
+        self.assertEqual(h.store.data['customer_orders', first_id]['status'], 'packed')
+        self.assertEqual(h.store.data['customer_orders', second_id]['status'], 'pending')
+
+        # Advance second item to confirmed (preparing) — still blocked!
+        self.assertEqual(
+            h.post(f'/vendors/orders/{second_id}/lifecycle-actions', {'action': 'accept', 'expected_revision': 0, 'request_id': 'b2-0'}, user='vendor').status_code,
+            200,
+        )
+        self.assertEqual(
+            h.post(f'/vendors/orders/{second_id}/lifecycle-actions', {'action': 'start_preparing', 'expected_revision': 1, 'request_id': 'b2-1'}, user='vendor').status_code,
+            200,
+        )
+        blocked_prep = h.client.put(
+            f'/vendors/orders/{first_id}/status',
+            json={'status': 'delivered'},
+            headers={'Authorization': 'Bearer vendor'},
+        )
+        self.assertEqual(blocked_prep.status_code, 409)
+
+        # Mark second item ready (packed) — now delivery succeeds
+        self.assertEqual(
+            h.post(f'/vendors/orders/{second_id}/lifecycle-actions', {'action': 'mark_ready', 'expected_revision': 2, 'request_id': 'b2-2'}, user='vendor').status_code,
+            200,
+        )
+        ok = h.client.put(
+            f'/vendors/orders/{first_id}/status',
+            json={'status': 'delivered'},
+            headers={'Authorization': 'Bearer vendor'},
+        )
+        self.assertEqual(ok.status_code, 200, ok.json)
+        self.assertEqual(h.store.data['customer_orders', first_id]['status'], 'delivered')

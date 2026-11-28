@@ -311,6 +311,27 @@ def update_order_status(order_id):
             raise KhataError("Order status transition is not allowed", 409)
         if order.get("payment_method") in {"razorpay", "upi"} and order.get("payment_status") != "paid":
             raise KhataError("Online payment must be captured before fulfillment", 409)
+        if status == "delivered":
+            for item in order.get("items") or []:
+                if isinstance(item, dict):
+                    item_status = (item.get("preparation_status") or item.get("status") or "").strip().lower()
+                    if item_status and item_status not in {"packed", "ready", "delivered", "completed"}:
+                        raise KhataError("All items in this order must be packed/ready before confirming delivery", 409)
+            batch_id = order.get("batch_id")
+            if batch_id:
+                siblings = tx.get(col(CUSTOMER_ORDERS).where(filter=FieldFilter("batch_id", "==", batch_id)))
+                for sib_snap in siblings:
+                    if sib_snap.id == order_id:
+                        continue
+                    sib = sib_snap.to_dict() or {}
+                    if sib.get("vendor_id") != order.get("vendor_id") or sib.get("customer_id") != order.get("customer_id"):
+                        continue
+                    sib_status = aliases.get((sib.get("status") or "").strip().lower(), (sib.get("status") or "").strip().lower())
+                    if sib_status in {"cancelled", "rejected", "removed"}:
+                        continue
+                    sib_stage = project(sib).get("stage")
+                    if sib_status not in {"packed", "delivered"} or sib_stage in {"placed", "accepted", "preparing"}:
+                        raise KhataError("All items in this order must be packed/ready before confirming delivery", 409)
         changes = {"status": status, "updated_at": now_iso()}
         if status == "delivered" and order.get("payment_method") == "cash":
             changes.update({"payment_status": "paid", "partial_amount_paid": order.get("total_price", 0), "due_amount": 0.0})
