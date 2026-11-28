@@ -55,6 +55,22 @@ def legacy_patch(order, changes):
     return {**changes, "lifecycle": lifecycle}
 
 
+def correction_patch(order, target_status, changes):
+    """Apply an authorized backward status correction and reconcile lifecycle."""
+    if not isinstance(order.get("lifecycle"), dict):
+        return dict(changes)
+    lifecycle = deepcopy(order["lifecycle"])
+    revision = lifecycle.get("revision")
+    if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
+        raise ValueError("Invalid lifecycle revision")
+    mapped = _STATUS_STAGE.get(target_status)
+    if mapped not in _RANK:
+        raise ValueError("Target status cannot be corrected in lifecycle")
+    lifecycle["stage"] = mapped
+    lifecycle["revision"] = revision + 1
+    return {**changes, "lifecycle": lifecycle}
+
+
 def action_for(order):
     return _ACTIONS.get(project(order).get("stage"))
 

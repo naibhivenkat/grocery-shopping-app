@@ -130,6 +130,78 @@ class LifecycleRouteTests(unittest.TestCase):
         self.assertEqual(h.row()['lifecycle']['revision'], 2)
         self.assertEqual(h.row()['lifecycle_receipts'], receipts)
 
+    def test_controlled_status_correction_and_restrictions(self):
+        h = self.harness
+        lifecycle_path = f'/vendors/orders/{h.anchor}/lifecycle-actions'
+        corr_path = f'/vendors/orders/{h.anchor}/status-correction'
+        for step, action in enumerate(('accept', 'start_preparing', 'mark_ready')):
+            res = h.post(
+                lifecycle_path,
+                {'action': action, 'expected_revision': step, 'request_id': f'step-{step}'},
+                user='vendor',
+            )
+            self.assertEqual(res.status_code, 200)
+        self.assertEqual(h.row()['status'], 'packed')
+
+        # Missing/short reason rejected
+        self.assertEqual(h.post(corr_path, {'status': 'confirmed', 'reason': 'no'}, user='vendor').status_code, 422)
+        # Other vendor rejected
+        self.assertEqual(h.post(corr_path, {'status': 'confirmed', 'reason': 'Wrong item packed'}, user='other_vendor').status_code, 403)
+        # Forbidden jump packed -> pending rejected
+        self.assertEqual(h.post(corr_path, {'status': 'pending', 'reason': 'Jump back'}, user='vendor').status_code, 409)
+        # Permitted packed -> confirmed with idempotency and revision check
+        self.assertEqual(
+            h.post(corr_path, {'status': 'confirmed', 'reason': 'Stale rev', 'expected_revision': 0}, user='vendor').status_code,
+            409,
+        )
+        res = h.post(
+            corr_path,
+            {'status': 'confirmed', 'reason': 'Need to verify packing', 'expected_revision': 3, 'request_id': 'corr-1'},
+            user='vendor',
+        )
+        self.assertEqual(res.status_code, 200)
+        # Duplicate request_id replay is idempotent; mismatched input with same request_id is rejected
+        replay = h.post(
+            corr_path,
+            {'status': 'confirmed', 'reason': 'Need to verify packing', 'expected_revision': 3, 'request_id': 'corr-1'},
+            user='vendor',
+        )
+        self.assertEqual(replay.status_code, 200)
+        self.assertEqual(
+            h.post(
+                corr_path,
+                {'status': 'pending', 'reason': 'Different target', 'expected_revision': 3, 'request_id': 'corr-1'},
+                user='vendor',
+            ).status_code,
+            409,
+        )
+        self.assertEqual(h.row()['status'], 'confirmed')
+        self.assertEqual(h.row()['lifecycle']['stage'], 'accepted')
+        self.assertEqual(len(h.row()['status_corrections']), 1)
+        self.assertEqual(h.row()['status_corrections'][0]['from_status'], 'packed')
+        self.assertEqual(h.row()['status_corrections'][0]['to_status'], 'confirmed')
+
+        # Paid or preparing orders cannot be reverted confirmed -> pending
+        h.row()['payment_status'] = 'paid'
+        self.assertEqual(h.post(corr_path, {'status': 'pending', 'reason': 'Paid order'}, user='vendor').status_code, 409)
+        h.row()['payment_status'] = 'pending'
+        h.row()['partial_amount_paid'] = 50.0
+        self.assertEqual(h.post(corr_path, {'status': 'pending', 'reason': 'Partial paid'}, user='vendor').status_code, 409)
+        h.row()['partial_amount_paid'] = 0.0
+        h.row()['lifecycle']['stage'] = 'preparing'
+        self.assertEqual(h.post(corr_path, {'status': 'pending', 'reason': 'Preparing'}, user='vendor').status_code, 409)
+        h.row()['lifecycle']['stage'] = 'accepted'
+
+        # Permitted confirmed -> pending when unpaid and not yet preparing
+        res2 = h.post(corr_path, {'status': 'pending', 'reason': 'Recheck stock'}, user='vendor')
+        self.assertEqual(res2.status_code, 200)
+        self.assertEqual(h.row()['status'], 'pending')
+        self.assertEqual(h.row()['lifecycle']['stage'], 'placed')
+
+        # Terminal delivered order cannot be corrected
+        h.row()['status'] = 'delivered'
+        self.assertEqual(h.post(corr_path, {'status': 'confirmed', 'reason': 'Reopen'}, user='vendor').status_code, 409)
+
 
 class LifecycleFinancialWriterTests(unittest.TestCase):
     def test_settlement_bumps_only_effective_writes_and_keeps_receipts(self):
@@ -347,3 +419,146 @@ class LifecycleFinancialWriterTests(unittest.TestCase):
         self.assertEqual(h.row()['lifecycle']['revision'], 2)
         self.assertEqual(h.row()['lifecycle_receipts'], {'x': {'result': 'saved'}})
         self.assertEqual(h.stock(), 8)
+
+
+class OrderManagementIntegrationAcceptanceTests(unittest.TestCase):
+    def _harness(self):
+        from test_order_amendments import AmendmentTests
+        h = AmendmentTests('test_unpaid_ten_to_seven_changes_only_after_accept_without_phantom_stock')
+        h.setUp()
+        self.addCleanup(h.doCleanups)
+        return h
+
+    def _notif_count(self, h):
+        return sum(1 for (col_name, _) in h.store.data if col_name == 'notifications')
+
+    def test_idempotency_notifications_and_concurrent_corrections(self):
+        from concurrent.futures import ThreadPoolExecutor
+        h = self._harness()
+        h.place(method='cash', quantity=2)
+        lifecycle_path = f'/vendors/orders/{h.anchor}/lifecycle-actions'
+        corr_path = f'/vendors/orders/{h.anchor}/status-correction'
+        for step, action in enumerate(('accept', 'start_preparing', 'mark_ready')):
+            self.assertEqual(
+                h.post(lifecycle_path, {'action': action, 'expected_revision': step, 'request_id': f's-{step}'}, user='vendor').status_code,
+                200,
+            )
+
+        notifs_before = self._notif_count(h)
+        payload = {'status': 'confirmed', 'reason': 'Recheck packed bag', 'expected_revision': 3, 'request_id': 'idem-1'}
+        res1 = h.post(corr_path, payload, user='vendor')
+        self.assertEqual(res1.status_code, 200)
+        self.assertEqual(self._notif_count(h), notifs_before + 1)
+        self.assertEqual(len(h.row()['status_corrections']), 1)
+
+        # Identical replay: 200, no duplicate audit entry, no duplicate notification
+        res2 = h.post(corr_path, payload, user='vendor')
+        self.assertEqual(res2.status_code, 200)
+        self.assertEqual(res2.json, res1.json)
+        self.assertEqual(len(h.row()['status_corrections']), 1)
+        self.assertEqual(self._notif_count(h), notifs_before + 1)
+
+        # Same request_id with different payload: 409, no mutation
+        res_diff = h.post(corr_path, {'status': 'pending', 'reason': 'Other', 'expected_revision': 3, 'request_id': 'idem-1'}, user='vendor')
+        self.assertEqual(res_diff.status_code, 409)
+        self.assertEqual(h.row()['status'], 'confirmed')
+        self.assertEqual(self._notif_count(h), notifs_before + 1)
+
+        # Stale expected_revision: 409, no mutation
+        res_stale = h.post(corr_path, {'status': 'pending', 'reason': 'Stale', 'expected_revision': 0, 'request_id': 'idem-stale'}, user='vendor')
+        self.assertEqual(res_stale.status_code, 409)
+        self.assertEqual(h.row()['status'], 'confirmed')
+
+        # Move back to packed and run concurrent correction attempts
+        self.assertEqual(h.post(lifecycle_path, {'action': 'start_preparing', 'expected_revision': 4, 'request_id': 's-4'}, user='vendor').status_code, 200)
+        self.assertEqual(h.post(lifecycle_path, {'action': 'mark_ready', 'expected_revision': 5, 'request_id': 's-5'}, user='vendor').status_code, 200)
+        notifs_pre_race = self._notif_count(h)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(h.post, corr_path, {'status': 'confirmed', 'reason': 'Race A', 'expected_revision': 6, 'request_id': 'race-a'}, user='vendor')
+            f2 = pool.submit(h.post, corr_path, {'status': 'confirmed', 'reason': 'Race B', 'expected_revision': 6, 'request_id': 'race-b'}, user='vendor')
+            statuses = sorted([f1.result().status_code, f2.result().status_code])
+        self.assertEqual(statuses, [200, 409])
+        self.assertEqual(len(h.row()['status_corrections']), 2)
+        self.assertEqual(self._notif_count(h), notifs_pre_race + 1)
+
+    def test_authenticated_vendor_customer_workflow_and_reconciliation(self):
+        h = self._harness()
+        h.place(method='cash', quantity=2)
+        # Apply vendor discount before acceptance
+        disc_res = h.client.put(
+            f'/vendors/orders/{h.anchor}/discount',
+            json={'amount': 5.0},
+            headers={'Authorization': 'Bearer vendor'},
+        )
+        self.assertEqual(disc_res.status_code, 200, disc_res.json)
+
+        # Vendor lists orders
+        v_list = h.client.get('/vendors/orders', headers={'Authorization': 'Bearer vendor'})
+        self.assertEqual(v_list.status_code, 200)
+        self.assertEqual(v_list.json[0]['status'], 'pending')
+
+        # Vendor Accept -> Start Preparing -> Mark Ready -> Deliver
+        lifecycle_path = f'/vendors/orders/{h.anchor}/lifecycle-actions'
+        for step, action in enumerate(('accept', 'start_preparing', 'mark_ready')):
+            res = h.post(lifecycle_path, {'action': action, 'expected_revision': step + 1, 'request_id': f'wf-{step}'}, user='vendor')
+            self.assertEqual(res.status_code, 200, res.json)
+        deliv = h.client.put(
+            f'/vendors/orders/{h.anchor}/status',
+            json={'status': 'delivered'},
+            headers={'Authorization': 'Bearer vendor'},
+        )
+        self.assertEqual(deliv.status_code, 200, deliv.json)
+
+        # Refresh vendor list and customer list
+        v_after = h.client.get('/vendors/orders', headers={'Authorization': 'Bearer vendor'})
+        c_after = h.client.get('/orders', headers={'Authorization': 'Bearer customer'})
+        self.assertEqual(v_after.status_code, 200)
+        self.assertEqual(c_after.status_code, 200)
+
+        db_row = h.row()
+        v_row = next(r for r in v_after.json if r['uid'] == h.anchor)
+        c_row = next(r for r in c_after.json if r['uid'] == h.anchor)
+
+        # Cross-role reconciliation across backend doc, vendor API, and customer API
+        self.assertEqual(v_row['uid'], h.anchor)
+        self.assertEqual(c_row['uid'], h.anchor)
+        for field in (
+            'status', 'item_name', 'quantity', 'unit_price',
+            'subtotal_price', 'discount_amount', 'total_price',
+            'payment_method', 'payment_status', 'partial_amount_paid', 'due_amount',
+        ):
+            self.assertEqual(v_row.get(field), db_row.get(field), f'vendor mismatch on {field}')
+            self.assertEqual(c_row.get(field), db_row.get(field), f'customer mismatch on {field}')
+        self.assertEqual(db_row['status'], 'delivered')
+        self.assertEqual(db_row['payment_status'], 'paid')
+        self.assertEqual(db_row['due_amount'], 0.0)
+        self.assertEqual(v_row['lifecycle']['stage'], 'delivered')
+
+    def test_status_correction_negative_matrix(self):
+        h = self._harness()
+        h.place(method='cash', quantity=2)
+        corr_path = f'/vendors/orders/{h.anchor}/status-correction'
+        lifecycle_path = f'/vendors/orders/{h.anchor}/lifecycle-actions'
+        self.assertEqual(h.post(lifecycle_path, {'action': 'accept', 'expected_revision': 0, 'request_id': 'neg-1'}, user='vendor').status_code, 200)
+
+        # Unauthorized vendor
+        self.assertEqual(h.post(corr_path, {'status': 'pending', 'reason': 'Unauth'}, user='other_vendor').status_code, 403)
+        # Paid order
+        h.row()['payment_status'] = 'paid'
+        self.assertEqual(h.post(corr_path, {'status': 'pending', 'reason': 'Paid'}, user='vendor').status_code, 409)
+        h.row()['payment_status'] = 'pending'
+        # Partially paid order
+        h.row()['partial_amount_paid'] = 20.0
+        self.assertEqual(h.post(corr_path, {'status': 'pending', 'reason': 'Partial'}, user='vendor').status_code, 409)
+        h.row()['partial_amount_paid'] = 0.0
+        # Preparing order
+        self.assertEqual(h.post(lifecycle_path, {'action': 'start_preparing', 'expected_revision': 1, 'request_id': 'neg-2'}, user='vendor').status_code, 200)
+        self.assertEqual(h.post(corr_path, {'status': 'pending', 'reason': 'Preparing'}, user='vendor').status_code, 409)
+        # Invalid jump from packed -> pending
+        self.assertEqual(h.post(lifecycle_path, {'action': 'mark_ready', 'expected_revision': 2, 'request_id': 'neg-3'}, user='vendor').status_code, 200)
+        self.assertEqual(h.post(corr_path, {'status': 'pending', 'reason': 'Jump'}, user='vendor').status_code, 409)
+        # Terminal order
+        h.row()['status'] = 'delivered'
+        self.assertEqual(h.post(corr_path, {'status': 'confirmed', 'reason': 'Terminal'}, user='vendor').status_code, 409)
+        # None of the rejected attempts mutated status_corrections
+        self.assertFalse(h.row().get('status_corrections'))

@@ -12,7 +12,7 @@ from routes.khata import KhataError, _khata_error, _payload, _identifier, _text,
 from notification_delivery import notification_data, deliver_push
 from routes.measurement import FIELDS as UNIT_FIELDS, metadata, explicit, acknowledge
 from routes.order_amendments import guard_order_mutation, cash_collection_plan
-from services.order_lifecycle import action_for, legacy_patch, project, transition
+from services.order_lifecycle import action_for, correction_patch, legacy_patch, project, transition
 import subscription_service as subscriptions
 from routes.subscriptions import subscription_error
 
@@ -324,6 +324,115 @@ def update_order_status(order_id):
         return event
     deliver_push(update(db().transaction()), lookup=doc)
     return jsonify({"ok": True})
+
+
+@vendors_bp.post("/vendors/orders/<order_id>/status-correction")
+@require_role("vendor")
+def correct_order_status(order_id):
+    """Controlled, audited status correction for non-terminal vendor orders."""
+    payload = _payload()
+    target = payload.get("status")
+    reason = payload.get("reason")
+    expected_revision = payload.get("expected_revision")
+    request_id = payload.get("request_id")
+    if not isinstance(target, str):
+        raise KhataError("status is required")
+    aliases = {"accepted": "confirmed", "ready": "packed"}
+    target = aliases.get(target.strip().lower(), target.strip().lower())
+    if not isinstance(reason, str) or len(reason.strip()) < 3 or len(reason.strip()) > 300:
+        raise KhataError("A correction reason between 3 and 300 characters is required")
+    if expected_revision is not None and (type(expected_revision) is not int or expected_revision < 0):
+        raise KhataError("Invalid expected_revision")
+    req_key = None
+    if request_id is not None:
+        if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 200:
+            raise KhataError("Invalid request_id")
+        try:
+            req_key = hashlib.sha256(request_id.encode("utf-8")).hexdigest()
+        except UnicodeEncodeError:
+            raise KhataError("Invalid request_id") from None
+    clean_reason = reason.strip()
+    order_id = _identifier(order_id, "order_id")
+    ref = doc(CUSTOMER_ORDERS, order_id)
+    allowed_corrections = {"packed": {"confirmed"}, "confirmed": {"pending"}}
+    terminal_statuses = {"delivered", "completed", "cancelled", "rejected", "payment_failed", "removed"}
+    terminal_stages = {"delivered", "cancelled", "rejected", "removed"}
+
+    @firestore.transactional
+    def correct(tx):
+        snap = ref.get(transaction=tx)
+        if not snap.exists:
+            raise KhataError("Order not found", 404)
+        order = snap.to_dict() or {}
+        if order.get("vendor_id") != g.user_id:
+            raise KhataError("Not your order", 403)
+        if order.get("refund_status") in {"processing", "retryable", "submitted", "requires_review", "completed"}:
+            raise KhataError("Refund is in progress or already processed", 409)
+        guard_order_mutation(tx, order, lookup=doc)
+        receipts = dict(order.get("correction_receipts") or {})
+        fingerprint = {
+            "request_id": request_id,
+            "actor_id": g.user_id,
+            "status": target,
+            "reason": clean_reason,
+            "expected_revision": expected_revision,
+        }
+        if req_key and req_key in receipts:
+            previous = receipts[req_key]
+            if any(previous.get(k) != v for k, v in fingerprint.items()):
+                raise KhataError("Request id already used with different input", 409)
+            return previous["result"], None
+        current_lifecycle = project(order)
+        current_stage = current_lifecycle.get("stage")
+        if expected_revision is not None and current_lifecycle.get("revision") != expected_revision:
+            raise KhataError("Stale lifecycle revision", 409)
+        current = aliases.get(
+            (order.get("status") or "").strip().lower(),
+            (order.get("status") or "").strip().lower(),
+        )
+        if current in terminal_statuses or current_stage in terminal_stages:
+            raise KhataError("Completed or cancelled orders cannot be corrected", 409)
+        if target not in allowed_corrections.get(current, set()):
+            raise KhataError("Status correction is not allowed from current status", 409)
+        if target == "pending":
+            if order.get("payment_status") == "paid" or float(order.get("partial_amount_paid") or 0) > 0:
+                raise KhataError("Paid or partially paid orders cannot be reverted to pending", 409)
+            if current_stage == "preparing":
+                raise KhataError("Orders already in preparation cannot be reverted to pending", 409)
+        now = now_iso()
+        changes = {"status": target, "updated_at": now}
+        patched = correction_patch(order, target, changes)
+        to_stage = patched.get("lifecycle", {}).get("stage")
+        history = list(order.get("status_corrections") or [])
+        history.append({
+            "from_status": current,
+            "to_status": target,
+            "from_stage": current_stage,
+            "to_stage": to_stage,
+            "reason": clean_reason,
+            "actor_id": g.user_id,
+            "corrected_at": now,
+        })
+        patched["status_corrections"] = history
+        result = {"ok": True, "status": target, **({"lifecycle": patched["lifecycle"]} if "lifecycle" in patched else {})}
+        if req_key:
+            receipts[req_key] = {**fingerprint, "result": result}
+            patched["correction_receipts"] = receipts
+        tx.update(ref, patched)
+        event = notification_data(
+            order["customer_id"],
+            "order_status",
+            "Order status updated",
+            f"Your order status was updated to {target}.",
+            order_id,
+        )
+        tx.set(col(NOTIFICATIONS).document(), event)
+        return result, event
+
+    result, event = correct(db().transaction())
+    if event:
+        deliver_push(event, lookup=doc)
+    return jsonify(result)
 
 
 @vendors_bp.post("/vendors/orders/<order_id>/payment/confirm")
