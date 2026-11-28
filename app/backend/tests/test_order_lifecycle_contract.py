@@ -618,3 +618,30 @@ class OrderManagementIntegrationAcceptanceTests(unittest.TestCase):
         )
         self.assertEqual(ok.status_code, 200, ok.json)
         self.assertEqual(h.store.data['customer_orders', first_id]['status'], 'delivered')
+
+    def test_financial_reconciliation_partial_payment_invoice_calculation(self):
+        h = self._harness()
+        h.place(method='cash', quantity=2)
+        row = h.row()
+        total_price = float(row['total_price'])
+        paid_amount = 10.0
+        row['partial_amount_paid'] = paid_amount
+        row['due_amount'] = round(total_price - paid_amount, 2)
+        row['payment_status'] = 'pending'
+
+        inv_res = h.client.get(f'/orders/{h.anchor}/invoice', headers={'Authorization': 'Bearer customer'})
+        self.assertEqual(inv_res.status_code, 200)
+        inv = inv_res.json
+        self.assertEqual(inv['total'], total_price)
+        self.assertEqual(inv['due'], round(total_price - paid_amount, 2))
+        self.assertGreater(inv['due'], 0)
+
+    def test_gst_unconfigured_preserves_tax_neutral_totals(self):
+        h = self._harness()
+        h.place(method='cash', quantity=2)
+        row = h.row()
+        inv_res = h.client.get(f'/orders/{h.anchor}/invoice', headers={'Authorization': 'Bearer customer'})
+        self.assertEqual(inv_res.status_code, 200)
+        inv = inv_res.json
+        self.assertEqual(inv['subtotal'] - inv['discount'], inv['total'])
+
