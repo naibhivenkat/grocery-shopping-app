@@ -12,7 +12,7 @@ from routes.khata import KhataError, _khata_error, _payload, _identifier, _text,
 from notification_delivery import notification_data, deliver_push
 from routes.measurement import FIELDS as UNIT_FIELDS, metadata, explicit, acknowledge
 from routes.order_amendments import guard_order_mutation, cash_collection_plan
-from services.order_lifecycle import action_for, correction_patch, legacy_patch, project, transition
+from services.order_lifecycle import action_for, correction_patch, legacy_patch, normalize_financials, project, transition
 import subscription_service as subscriptions
 from routes.subscriptions import subscription_error
 
@@ -197,7 +197,7 @@ def list_orders():
                     result["allowed_actions"] = [action]
             except KhataError:
                 pass
-            return result
+            return normalize_financials(result)
         return visible(db().transaction())
     return jsonify([value for d in query.stream()
                     if (value := read_visible(d.reference)) is not None])

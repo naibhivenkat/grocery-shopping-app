@@ -27,7 +27,7 @@ from notification_delivery import notification_data, deliver_push
 from routes.measurement import metadata, explicit, acknowledge, line_paise, same_base, quantity_label
 from routes.discounts import best_promotion
 from routes.order_amendments import guard_order_mutation
-from services.order_lifecycle import legacy_patch, native_lifecycle, project
+from services.order_lifecycle import legacy_patch, native_lifecycle, normalize_financials, project
 
 
 from routes.favorites import register_favorites
@@ -481,7 +481,7 @@ def list_customer_orders():
         order.pop("lifecycle_receipts", None)
         order["lifecycle"] = project(order)
         order["allowed_actions"] = []
-        result.append(_with_vendor_profile(order))
+        result.append(normalize_financials(_with_vendor_profile(order)))
     return jsonify(result)
 
 

@@ -6,7 +6,7 @@ from routes.order_amendments import guard_order_mutation
 from xml.sax.saxutils import escape
 
 from firebase_admin import firestore
-from services.order_lifecycle import legacy_patch
+from services.order_lifecycle import legacy_patch, normalize_financials
 from flask import Blueprint, g, jsonify, request, send_file, Response
 from google.cloud.firestore_v1.base_query import FieldFilter
 
@@ -38,17 +38,19 @@ def invoice_data(order_id, selected_ids=None):
             raise KhataError("Selected items do not belong to this current bill", 422)
     lines = []
     for entry in snapshots:
-        value = entry.to_dict() or {}
-        if value.get("status") == "removed":
+        raw_val = entry.to_dict() or {}
+        if raw_val.get("status") == "removed":
             continue
-        if (value.get("customer_id"), value.get("vendor_id")) != (order.get("customer_id"), order.get("vendor_id")):
+        if (raw_val.get("customer_id"), raw_val.get("vendor_id")) != (order.get("customer_id"), order.get("vendor_id")):
             raise KhataError("Bill contains inconsistent parties", 409)
         if selected_ids is not None and entry.id not in selected_ids:
             continue
+        value = normalize_financials(raw_val)
         total = _money_paise(value.get("total_price", 0), allow_zero=True)
         discount = _money_paise(value.get("discount_amount", 0), allow_zero=True)
         subtotal = _money_paise(value.get("subtotal", (total + discount) / 100), allow_zero=True)
-        due = _money_paise(value.get("due_amount", 0 if value.get("payment_status") == "paid" else total / 100), allow_zero=True)
+        due = _money_paise(value.get("due_amount", 0), allow_zero=True)
+        paid = _money_paise(value.get("partial_amount_paid", 0), allow_zero=True)
         lines.append({"order_id": entry.id, "name": value.get("item_name") or "Product",
                       "price_basis": f"INR {value.get('item_selling_price', value.get('item_unit_price', 0)):.2f} / {quantity_label(metadata(value)['pricing_quantity'], value)}",
                       "quantity": value.get("quantity", 1), "quantity_label": quantity_label(value.get("quantity", 1), value),
@@ -56,16 +58,29 @@ def invoice_data(order_id, selected_ids=None):
                       "subtotal": subtotal / 100, "discount": discount / 100, "total": total / 100,
                       "due": due / 100, "status": value.get("status"),
                       "payment_exempt": value.get("payment_exempt") is True,
-                      "partial_amount_paid": value.get("partial_amount_paid", 0),
+                      "partial_amount_paid": paid / 100,
                       "payment_status": value.get("payment_status", "pending")})
     lines.sort(key=lambda value: value["order_id"])
+    total_val = sum(round(line["total"] * 100) for line in lines) / 100
+    due_val = sum(round(line["due"] * 100) for line in lines) / 100
+    paid_val = sum(round(line["partial_amount_paid"] * 100) for line in lines) / 100
+    if due_val <= 0.005:
+        inv_payment_status = "paid"
+    elif paid_val > 0.005 and due_val > 0.005:
+        inv_payment_status = "partially_paid"
+    else:
+        inv_payment_status = "pending"
     return {"invoice_number": f"LS-{batch_id or order_id}", "created_at": order.get("created_at"),
             "customer_name": order.get("customer_name") or "Customer", "shop_name": order.get("vendor_name") or "Shop",
             "payment_method": order.get("payment_method"), "lines": lines,
             "amendment_pending": any((entry.to_dict() or {}).get("amendment_pending") for entry in snapshots),
             "selection": selected_ids is not None,
-            **{field: sum(round(line[key] * 100) for line in lines) / 100
-               for field, key in (("subtotal", "subtotal"), ("discount", "discount"), ("total", "total"), ("due", "due"))}}
+            "subtotal": sum(round(line["subtotal"] * 100) for line in lines) / 100,
+            "discount": sum(round(line["discount"] * 100) for line in lines) / 100,
+            "total": total_val,
+            "due": due_val,
+            "paid_amount": paid_val,
+            "payment_status": inv_payment_status}
 
 
 @billing_bp.get("/orders/<order_id>/invoice")
@@ -90,15 +105,18 @@ def invoice_html(invoice):
         return f"₹{value:,.2f}"
 
     lines = invoice['lines']
+    due_val = float(invoice.get('due', 0))
     payment_states = {str(line.get('payment_status') or 'unknown').strip().lower() for line in lines}
     if lines and all(line.get('payment_exempt') is True and line['total'] == 0 for line in lines):
         payment_label, badge_kind = 'No payment required', 'settled'
-    elif payment_states == {'paid'} and invoice['due'] == 0:
+    elif payment_states == {'paid'} and due_val <= 0.005:
         payment_label, badge_kind = 'Paid', 'settled'
     elif payment_states == {'paid'}:
         payment_label, badge_kind = 'Payment review required', 'pending'
     elif payment_states in ({'pending'}, {'unpaid'}):
         payment_label, badge_kind = 'Payment pending', 'pending'
+    elif payment_states == {'partially_paid'}:
+        payment_label, badge_kind = 'Partially Paid', 'pending'
     elif len(payment_states) == 1:
         payment_label, badge_kind = label(next(iter(payment_states))), 'pending'
     else:

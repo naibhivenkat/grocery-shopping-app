@@ -1,6 +1,6 @@
 import unittest
 
-from services.order_lifecycle import action_for, legacy_patch, native_lifecycle, project, transition
+from services.order_lifecycle import action_for, legacy_patch, native_lifecycle, normalize_financials, project, transition
 
 
 class LifecycleFoundationTests(unittest.TestCase):
@@ -644,4 +644,93 @@ class OrderManagementIntegrationAcceptanceTests(unittest.TestCase):
         self.assertEqual(inv_res.status_code, 200)
         inv = inv_res.json
         self.assertEqual(inv['subtotal'] - inv['discount'], inv['total'])
+
+    def test_normalize_financials_contract_matrix(self):
+        # 1. Fully paid order
+        paid_order = normalize_financials({"total_price": 100.0, "due_amount": 0.0, "payment_status": "pending"})
+        self.assertEqual(paid_order["payment_status"], "paid")
+        self.assertEqual(paid_order["due_amount"], 0.0)
+        self.assertEqual(paid_order["partial_amount_paid"], 100.0)
+
+        # 2. Partially paid order
+        partial_order = normalize_financials({"total_price": 100.0, "partial_amount_paid": 40.0, "due_amount": 60.0})
+        self.assertEqual(partial_order["payment_status"], "partially_paid")
+        self.assertEqual(partial_order["partial_amount_paid"], 40.0)
+        self.assertEqual(partial_order["due_amount"], 60.0)
+
+        # 3. Unpaid order
+        unpaid_order = normalize_financials({"total_price": 100.0, "partial_amount_paid": 0.0, "due_amount": 100.0})
+        self.assertEqual(unpaid_order["payment_status"], "pending")
+        self.assertEqual(unpaid_order["partial_amount_paid"], 0.0)
+        self.assertEqual(unpaid_order["due_amount"], 100.0)
+
+        # 4. Conflicting legacy record (status says 'paid' but due_amount > 0)
+        conflicting = normalize_financials({"total_price": 100.0, "payment_status": "paid", "due_amount": 35.0})
+        self.assertEqual(conflicting["payment_status"], "partially_paid")
+        self.assertEqual(conflicting["due_amount"], 35.0)
+        self.assertEqual(conflicting["partial_amount_paid"], 65.0)
+
+        # 5. Legacy paid record without explicit due or paid amounts
+        legacy_paid = normalize_financials({"total_price": 150.0, "payment_status": "paid"})
+        self.assertEqual(legacy_paid["payment_status"], "paid")
+        self.assertEqual(legacy_paid["due_amount"], 0.0)
+        self.assertEqual(legacy_paid["partial_amount_paid"], 150.0)
+
+        # 6. Zero value orders (exempt vs non-exempt)
+        exempt_zero = normalize_financials({"total_price": 0.0, "payment_exempt": True})
+        self.assertEqual(exempt_zero["payment_status"], "paid")
+        self.assertEqual(exempt_zero["due_amount"], 0.0)
+        self.assertEqual(exempt_zero["partial_amount_paid"], 0.0)
+
+        non_exempt_zero = normalize_financials({"total_price": 0.0, "payment_status": "pending"})
+        self.assertEqual(non_exempt_zero["payment_status"], "pending")
+
+    def test_vendor_and_customer_order_apis_and_invoice_reconcile_partial_payment(self):
+        h = self._harness()
+        h.place(method='cash', quantity=2)
+        row = h.row()
+        total_price = float(row['total_price'])
+        paid_amount = 20.0
+        due_amount = round(total_price - paid_amount, 2)
+
+        # Simulate conflicting legacy record: payment_status='paid' but positive due_amount
+        row['total_price'] = total_price
+        row['partial_amount_paid'] = paid_amount
+        row['due_amount'] = due_amount
+        row['payment_status'] = 'paid'
+
+        # 1. Vendor orders API must return reconciled payment status
+        vendor_res = h.client.get('/vendors/orders', headers={'Authorization': 'Bearer vendor'})
+        self.assertEqual(vendor_res.status_code, 200)
+        v_orders = vendor_res.json
+        self.assertTrue(len(v_orders) > 0)
+        v_order = next(o for o in v_orders if o.get('uid') == h.anchor or o.get('id') == h.anchor or o.get('order_id') == h.anchor)
+        self.assertEqual(v_order['payment_status'], 'partially_paid')
+        self.assertEqual(v_order['partial_amount_paid'], paid_amount)
+        self.assertEqual(v_order['due_amount'], due_amount)
+
+        # 2. Customer orders API must return identical reconciled payment status
+        cust_res = h.client.get('/orders', headers={'Authorization': 'Bearer customer'})
+        self.assertEqual(cust_res.status_code, 200)
+        c_orders = cust_res.json
+        self.assertTrue(len(c_orders) > 0)
+        c_order = next(o for o in c_orders if o.get('uid') == h.anchor or o.get('id') == h.anchor or o.get('order_id') == h.anchor)
+        self.assertEqual(c_order['payment_status'], 'partially_paid')
+        self.assertEqual(c_order['partial_amount_paid'], paid_amount)
+        self.assertEqual(c_order['due_amount'], due_amount)
+
+        # 3. Invoice JSON must return unified payment status
+        inv_res = h.client.get(f'/orders/{h.anchor}/invoice', headers={'Authorization': 'Bearer customer'})
+        self.assertEqual(inv_res.status_code, 200)
+        inv = inv_res.json
+        self.assertEqual(inv['payment_status'], 'partially_paid')
+        self.assertEqual(inv['paid_amount'], paid_amount)
+        self.assertEqual(inv['due'], due_amount)
+
+        # 4. Invoice HTML must display Partially Paid
+        html_res = h.client.get(f'/orders/{h.anchor}/invoice.html', headers={'Authorization': 'Bearer customer'})
+        self.assertEqual(html_res.status_code, 200)
+        html_content = html_res.data.decode('utf-8')
+        self.assertIn('Partially Paid', html_content)
+        self.assertNotIn('Payment review required', html_content)
 
