@@ -734,3 +734,25 @@ class OrderManagementIntegrationAcceptanceTests(unittest.TestCase):
         self.assertIn('Partially Paid', html_content)
         self.assertNotIn('Payment review required', html_content)
 
+    def test_vendor_status_cancellation_requires_mandatory_reason(self):
+        h = self._harness()
+        h.place(method='cash', quantity=1)
+        # 1. Vendor PUT with status=cancelled without reason must fail with 400
+        res_no_reason = h.client.put(
+            f'/vendors/orders/{h.anchor}/status',
+            json={'status': 'cancelled'},
+            headers={'Authorization': 'Bearer vendor'},
+        )
+        self.assertEqual(res_no_reason.status_code, 400)
+        self.assertIn('reason is required', res_no_reason.json.get('detail', '').lower())
+
+        # 2. Vendor PUT with valid reason succeeds
+        res_with_reason = h.client.put(
+            f'/vendors/orders/{h.anchor}/status',
+            json={'status': 'cancelled', 'reason': 'Item out of stock'},
+            headers={'Authorization': 'Bearer vendor'},
+        )
+        self.assertEqual(res_with_reason.status_code, 200)
+        self.assertEqual(h.store.data['customer_orders', h.anchor]['status'], 'cancelled')
+        self.assertEqual(h.store.data['customer_orders', h.anchor].get('cancellation_reason'), 'Item out of stock')
+

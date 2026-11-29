@@ -116,7 +116,7 @@ class CoreRoutesTests(unittest.TestCase):
         order.update({"payment_method": "khata", "khata_ledger_id": "ledger"})
         self.store.data[(storage.KHATA_LEDGERS, "ledger")] = {"vendor_id": "vendor", "customer_id": "customer", "balance": 50}
         for _ in range(2):
-            self.assertEqual(self.call("/vendors/orders/order/status", {"status": "cancelled"}, "PUT").status_code, 200)
+            self.assertEqual(self.call("/vendors/orders/order/status", {"status": "cancelled", "reason": "Vendor cancellation"}, "PUT").status_code, 200)
         self.assertEqual(self.store.data[(storage.SHOP_ITEMS, "rice")]["stock_quantity"], 11)
         self.assertEqual(self.store.data[(storage.KHATA_LEDGERS, "ledger")]["balance"], 24.5)
         self.assertEqual(len(self.values(storage.KHATA_TRANSACTIONS)), 1)

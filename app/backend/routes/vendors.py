@@ -283,14 +283,17 @@ def update_order_status(order_id):
         raise KhataError("Unsupported order status")
     order_id = _identifier(order_id, "order_id")
     if status == "cancelled":
+        reason = (payload.get("reason") or "").strip()
+        if not reason or len(reason) < 3:
+            raise KhataError("A valid cancellation reason is required", 400)
         from routes.shops import cancel_order_atomic
         try:
-            cancel_order_atomic(order_id, g.user_id, vendor=True)
+            cancel_order_atomic(order_id, g.user_id, vendor=True, reason=reason)
         except PermissionError as exc:
             raise KhataError(str(exc), 403) from None
         except ValueError as exc:
             raise KhataError(str(exc), 409) from None
-        return jsonify({"ok": True})
+        return jsonify({"ok": True, "cancellation_reason": reason})
     ref = doc(CUSTOMER_ORDERS, order_id)
 
     @firestore.transactional

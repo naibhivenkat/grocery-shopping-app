@@ -485,7 +485,7 @@ def list_customer_orders():
     return jsonify(result)
 
 
-def cancel_order_atomic(order_id, actor_id, vendor=False):
+def cancel_order_atomic(order_id, actor_id, vendor=False, reason=None):
     @firestore.transactional
     def commit(tx):
         ref = doc(CUSTOMER_ORDERS, order_id)
@@ -529,7 +529,10 @@ def cancel_order_atomic(order_id, actor_id, vendor=False):
             amount = _paise(order["total_price"])
             if balance < amount:
                 raise ValueError("Khata payments require shop owner reconciliation before cancellation")
-        tx.update(ref, legacy_patch(order, {"status": "cancelled", "due_amount": 0.0, "updated_at": now_iso()}))
+        patch_data = {"status": "cancelled", "due_amount": 0.0, "updated_at": now_iso()}
+        if reason:
+            patch_data["cancellation_reason"] = reason
+        tx.update(ref, legacy_patch(order, patch_data))
         if restored_stock is not None:
             tx.update(item_ref, {"stock_quantity": restored_stock, "is_available": item_data.get("disabled_by_admin") is not True, "updated_at": now_iso()})
         if ledger_ref and amount > 0:
@@ -548,8 +551,10 @@ def cancel_order_atomic(order_id, actor_id, vendor=False):
 @shops_bp.post("/orders/<order_id>/cancel")
 @require_auth
 def cancel_order(order_id):
+    payload = request.get_json(silent=True) or {}
+    reason = (payload.get("reason") or "").strip() if isinstance(payload, dict) else None
     try:
-        cancel_order_atomic(order_id, g.user_id)
+        cancel_order_atomic(order_id, g.user_id, reason=reason)
         return jsonify({"ok": True})
     except PermissionError as exc:
         return jsonify({"detail": str(exc)}), 403
