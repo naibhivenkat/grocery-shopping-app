@@ -193,6 +193,168 @@ class DiscountCheckoutTests(unittest.TestCase):
             self.batch()
         self.assertEqual(self.store.data, before)
 
+    def test_fully_discounted_zero_value_cash_order_never_issues_receipt_or_notification(self):
+        self.promo(target_type='shop', discount_value=100)
+        response = self.order(quantity=2, total_price=24.7)
+        self.assertEqual(response.status_code, 201)
+        order_id = response.json['order_id']
+        entry_before = self.store.data[(storage.CUSTOMER_ORDERS, order_id)]
+        self.assertTrue(entry_before['payment_exempt'])
+        self.assertEqual(entry_before['total_price'], 0.0)
+
+        confirmed = self.post(f'/vendors/orders/{order_id}/payment/confirm', user='vendor')
+        self.assertEqual(confirmed.status_code, 200)
+        self.assertIsNone(confirmed.json.get('receipt_number'))
+
+        entry_after = self.store.data[(storage.CUSTOMER_ORDERS, order_id)]
+        self.assertEqual(entry_after['payment_status'], 'paid')
+        self.assertEqual(entry_after['partial_amount_paid'], 0.0)
+        self.assertEqual(entry_after['due_amount'], 0.0)
+        self.assertNotIn('paid_at', entry_after)
+        self.assertNotIn('payment_confirmed_by', entry_after)
+        self.assertNotIn('receipt_number', entry_after)
+        self.assertFalse(any(event['type'] == 'order_payment' for event in self.values(storage.NOTIFICATIONS)))
+
+    def test_mixed_batch_payable_line_confirmation_reconciles_exempt_without_false_collection(self):
+        self.promo(target_type='product', product_id='rice', discount_value=100)
+        response = self.batch()
+        free_id = response.json['order_ids'][0]
+        payable_id = response.json['order_ids'][1]
+
+        confirmed = self.post(f'/vendors/orders/{payable_id}/payment/confirm', user='vendor')
+        self.assertEqual(confirmed.status_code, 200)
+        receipt = confirmed.json.get('receipt_number')
+        self.assertIsNotNone(receipt)
+        self.assertTrue(receipt.startswith('REC-'))
+
+        payable_entry = self.store.data[(storage.CUSTOMER_ORDERS, payable_id)]
+        self.assertEqual(payable_entry['payment_status'], 'paid')
+        self.assertEqual(payable_entry['partial_amount_paid'], 20.0)
+        self.assertEqual(payable_entry['due_amount'], 0.0)
+        self.assertIn('paid_at', payable_entry)
+        self.assertEqual(payable_entry['payment_confirmed_by'], 'vendor')
+        self.assertEqual(payable_entry['receipt_number'], receipt)
+
+        free_entry = self.store.data[(storage.CUSTOMER_ORDERS, free_id)]
+        self.assertEqual(free_entry['payment_status'], 'paid')
+        self.assertEqual(free_entry['partial_amount_paid'], 0.0)
+        self.assertEqual(free_entry['due_amount'], 0.0)
+        self.assertNotIn('paid_at', free_entry)
+        self.assertNotIn('payment_confirmed_by', free_entry)
+        self.assertNotIn('receipt_number', free_entry)
+
+        events = [e for e in self.values(storage.NOTIFICATIONS) if e['type'] == 'order_payment']
+        self.assertEqual(len(events), 1)
+        self.assertIn('20.00', events[0]['body'])
+
+    def test_normal_payable_cash_order_reconciliation(self):
+        response = self.order(quantity=2, total_price=24.7)
+        self.assertEqual(response.status_code, 201)
+        order_id = response.json['order_id']
+
+        confirmed = self.post(f'/vendors/orders/{order_id}/payment/confirm', user='vendor')
+        self.assertEqual(confirmed.status_code, 200)
+        receipt = confirmed.json.get('receipt_number')
+        self.assertIsNotNone(receipt)
+        self.assertTrue(receipt.startswith('REC-'))
+
+        entry = self.store.data[(storage.CUSTOMER_ORDERS, order_id)]
+        self.assertEqual(entry['payment_status'], 'paid')
+        self.assertEqual(entry['partial_amount_paid'], 24.7)
+        self.assertEqual(entry['due_amount'], 0.0)
+        self.assertIn('paid_at', entry)
+        self.assertEqual(entry['payment_confirmed_by'], 'vendor')
+        self.assertEqual(entry['receipt_number'], receipt)
+
+        events = [e for e in self.values(storage.NOTIFICATIONS) if e['type'] == 'order_payment']
+        self.assertEqual(len(events), 1)
+        self.assertIn('24.70', events[0]['body'])
+
+    def test_multiple_payable_lines_batch_reconciliation(self):
+        response = self.batch()
+        first_id = response.json['order_ids'][0]
+        second_id = response.json['order_ids'][1]
+
+        confirmed = self.post(f'/vendors/orders/{first_id}/payment/confirm', user='vendor')
+        self.assertEqual(confirmed.status_code, 200)
+        receipt = confirmed.json.get('receipt_number')
+        self.assertIsNotNone(receipt)
+        self.assertTrue(receipt.startswith('REC-'))
+
+        first = self.store.data[(storage.CUSTOMER_ORDERS, first_id)]
+        second = self.store.data[(storage.CUSTOMER_ORDERS, second_id)]
+        self.assertEqual(first['payment_status'], 'paid')
+        self.assertEqual(first['partial_amount_paid'], 24.7)
+        self.assertEqual(first['receipt_number'], receipt)
+        self.assertEqual(first['payment_confirmed_by'], 'vendor')
+
+        self.assertEqual(second['payment_status'], 'paid')
+        self.assertEqual(second['partial_amount_paid'], 20.0)
+        self.assertEqual(second['receipt_number'], receipt)
+        self.assertEqual(second['payment_confirmed_by'], 'vendor')
+
+        events = [e for e in self.values(storage.NOTIFICATIONS) if e['type'] == 'order_payment']
+        self.assertEqual(len(events), 1)
+        self.assertIn('44.70', events[0]['body'])
+
+    def test_duplicate_cash_confirmation_idempotent(self):
+        # 1. Payable order idempotency
+        response = self.order(quantity=1, total_price=12.35)
+        order_id = response.json['order_id']
+        conf1 = self.post(f'/vendors/orders/{order_id}/payment/confirm', user='vendor')
+        rec1 = conf1.json.get('receipt_number')
+        self.assertIsNotNone(rec1)
+        notifs_before = len(self.values(storage.NOTIFICATIONS))
+
+        conf2 = self.post(f'/vendors/orders/{order_id}/payment/confirm', user='vendor')
+        self.assertEqual(conf2.status_code, 200)
+        self.assertEqual(conf2.json.get('receipt_number'), rec1)
+        self.assertEqual(len(self.values(storage.NOTIFICATIONS)), notifs_before)
+
+        # 2. Payment exempt order idempotency
+        self.promo(target_type='shop', discount_value=100)
+        resp_exempt = self.order(quantity=1, total_price=12.35)
+        exempt_id = resp_exempt.json['order_id']
+        conf_ex1 = self.post(f'/vendors/orders/{exempt_id}/payment/confirm', user='vendor')
+        self.assertEqual(conf_ex1.status_code, 200)
+        self.assertIsNone(conf_ex1.json.get('receipt_number'))
+
+        conf_ex2 = self.post(f'/vendors/orders/{exempt_id}/payment/confirm', user='vendor')
+        self.assertEqual(conf_ex2.status_code, 200)
+        self.assertIsNone(conf_ex2.json.get('receipt_number'))
+
+    def test_atomic_failure_during_batch_cash_reconciliation(self):
+        self.promo(target_type='product', product_id='rice', discount_value=100)
+        response = self.batch()
+        payable_id = response.json['order_ids'][1]
+
+        before = copy.deepcopy(self.store.data)
+        self.store.fail_commit = True
+        with self.assertRaisesRegex(RuntimeError, 'simulated write failure'):
+            self.post(f'/vendors/orders/{payable_id}/payment/confirm', user='vendor')
+        self.assertEqual(self.store.data, before)
+
+    def test_entire_batch_zero_value_no_receipt_or_notification(self):
+        self.promo(target_type='shop', discount_value=100)
+        response = self.batch()
+        first_id = response.json['order_ids'][0]
+        second_id = response.json['order_ids'][1]
+
+        confirmed = self.post(f'/vendors/orders/{first_id}/payment/confirm', user='vendor')
+        self.assertEqual(confirmed.status_code, 200)
+        self.assertIsNone(confirmed.json.get('receipt_number'))
+
+        first = self.store.data[(storage.CUSTOMER_ORDERS, first_id)]
+        second = self.store.data[(storage.CUSTOMER_ORDERS, second_id)]
+        for entry in (first, second):
+            self.assertEqual(entry['payment_status'], 'paid')
+            self.assertEqual(entry['partial_amount_paid'], 0.0)
+            self.assertEqual(entry['due_amount'], 0.0)
+            self.assertNotIn('paid_at', entry)
+            self.assertNotIn('payment_confirmed_by', entry)
+            self.assertNotIn('receipt_number', entry)
+        self.assertFalse(any(event['type'] == 'order_payment' for event in self.values(storage.NOTIFICATIONS)))
+
 
 class ManualDiscountTests(unittest.TestCase):
     setUp = bill_fixture.BillingImportTests.setUp
