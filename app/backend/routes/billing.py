@@ -18,6 +18,23 @@ billing_bp = Blueprint("billing", __name__)
 billing_bp.register_error_handler(KhataError, _khata_error)
 
 
+def _format_order_date(dt_val):
+    if not dt_val:
+        return "-"
+    if isinstance(dt_val, str):
+        try:
+            from datetime import datetime
+            clean = dt_val.replace("Z", "+00:00")
+            dt = datetime.fromisoformat(clean)
+            return dt.strftime("%d %b %Y, %I:%M %p")
+        except Exception:
+            return dt_val
+    try:
+        return dt_val.strftime("%d %b %Y, %I:%M %p")
+    except Exception:
+        return str(dt_val)
+
+
 def invoice_data(order_id, selected_ids=None):
     snap = doc(CUSTOMER_ORDERS, _identifier(order_id, "order_id")).get()
     if not snap.exists:
@@ -70,11 +87,21 @@ def invoice_data(order_id, selected_ids=None):
         inv_payment_status = "partially_paid"
     else:
         inv_payment_status = "pending"
-    return {"invoice_number": f"LS-{batch_id or order_id}", "created_at": order.get("created_at"),
+
+    ref_code = order.get("order_reference")
+    if not ref_code:
+        raw_id = batch_id or order_id
+        ref_code = raw_id[:8].upper() if raw_id else "UNKNOWN"
+    inv_number = ref_code if ref_code.startswith("LS-") else f"LS-{ref_code}"
+
+    available_snapshots = {entry.id for entry in snapshots if (entry.to_dict() or {}).get("status") != "removed"}
+    is_partial_selection = bool(selected_ids is not None and len(selected_ids) < len(available_snapshots))
+
+    return {"invoice_number": inv_number, "created_at": order.get("created_at"),
             "customer_name": order.get("customer_name") or "Customer", "shop_name": order.get("vendor_name") or "Shop",
             "payment_method": order.get("payment_method"), "lines": lines,
             "amendment_pending": any((entry.to_dict() or {}).get("amendment_pending") for entry in snapshots),
-            "selection": selected_ids is not None,
+            "selection": is_partial_selection,
             "subtotal": sum(round(line["subtotal"] * 100) for line in lines) / 100,
             "discount": sum(round(line["discount"] * 100) for line in lines) / 100,
             "total": total_val,
@@ -130,9 +157,18 @@ def invoice_html(invoice):
         <td class="numeric payable">{money(line['total'])}</td>
         <td class="line-status"><span>Order: {label(line['status'])}</span><span>Payment: {label(line['payment_status'])}</span></td>
         </tr>""" for line in lines)
-    details = ''.join(f'<div class="detail"><span class="detail-label">{caption}</span><span class="detail-value">{text(invoice.get(field) or "-")}</span></div>'
-        for caption, field in (('Customer', 'customer_name'), ('Invoice number', 'invoice_number'),
-                               ('Order date', 'created_at'), ('Payment method', 'payment_method')))
+    raw_date = str(invoice.get('created_at') or '-')
+    formatted_date = _format_order_date(invoice.get('created_at'))
+    if formatted_date != '-' and formatted_date != raw_date:
+        display_date = f"{formatted_date} ({raw_date})"
+    else:
+        display_date = raw_date
+
+    details = ''.join(f'<div class="detail"><span class="detail-label">{caption}</span><span class="detail-value">{text(val or "-")}</span></div>'
+        for caption, val in (('Customer', invoice.get('customer_name')),
+                             ('Invoice number', invoice.get('invoice_number')),
+                             ('Order date', display_date),
+                             ('Payment method', invoice.get('payment_method'))))
     totals = ''.join(f'<tr class="{style}"><th scope="row">{caption}</th><td class="numeric">{money(invoice[field])}</td></tr>'
         for caption, field, style in (('Subtotal', 'subtotal', ''), ('Discount', 'discount', ''),
                                      ('Total payable', 'total', 'grand-total'), ('Amount due', 'due', 'amount-due')))

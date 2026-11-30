@@ -481,12 +481,35 @@ def confirm_cash_payment(order_id):
         if order.get("payment_status") == "paid":
             return None, order.get("receipt_number")
         amount = _money_paise(order.get("total_price"), allow_zero=True)
-        if amount == 0:
-            if order.get("payment_exempt") is not True:
+        batch_id = order.get("batch_id")
+        targets = [snap]
+        if batch_id:
+            targets = list(tx.get(col(CUSTOMER_ORDERS).where(filter=FieldFilter("batch_id", "==", batch_id))))
+
+        valid_targets = []
+        total_amount = 0
+        for s in targets:
+            s_order = s.to_dict() or {}
+            if s_order.get("vendor_id") != g.user_id:
+                continue
+            if s_order.get("status") in {"cancelled", "rejected", "removed"}:
+                continue
+            amt = _money_paise(s_order.get("total_price"), allow_zero=True)
+            total_amount += amt
+            valid_targets.append((s.reference, s_order, amt))
+
+        if not valid_targets:
+            valid_targets = [(ref, order, amount)]
+            total_amount = amount
+
+        if total_amount == 0:
+            if order.get("payment_exempt") is not True and not all(t[1].get("payment_exempt") is True for t in valid_targets):
                 raise KhataError("Zero payment requires a verified order discount", 409)
-            tx.update(ref, legacy_patch(order, {"payment_status": "paid", "partial_amount_paid": 0, "due_amount": 0,
-                            "updated_at": now_iso()}))
+            for t_ref, t_order, _ in valid_targets:
+                tx.update(t_ref, legacy_patch(t_order, {"payment_status": "paid", "partial_amount_paid": 0, "due_amount": 0,
+                                "updated_at": now_iso()}))
             return None, None
+        amount = total_amount
         timestamp = now_iso()
         receipt_no = f"REC-{timestamp[:7].replace('-', '')}-{ref.id[:6].upper()}"
         khata_ledger_id = order.get("khata_ledger_id")
@@ -524,8 +547,9 @@ def confirm_cash_payment(order_id):
                 "previous_balance": current_bal / 100,
                 "new_balance": new_bal / 100,
             })
-        tx.update(ref, legacy_patch(order, {"payment_status": "paid", "partial_amount_paid": amount / 100,
-            "due_amount": 0, "paid_at": timestamp, "payment_confirmed_by": g.user_id, "receipt_number": receipt_no, "updated_at": timestamp}))
+        for t_ref, t_order, t_amt in valid_targets:
+            tx.update(t_ref, legacy_patch(t_order, {"payment_status": "paid", "partial_amount_paid": t_amt / 100,
+                "due_amount": 0, "paid_at": timestamp, "payment_confirmed_by": g.user_id, "receipt_number": receipt_no, "updated_at": timestamp}))
         for batch_ref, batch_changes in cash_writes:
             tx.set(batch_ref, batch_changes, merge=True)
         event = notification_data(order["customer_id"], "order_payment", "Cash payment confirmed",
