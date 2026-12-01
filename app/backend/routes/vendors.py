@@ -177,30 +177,44 @@ def list_orders():
     query = col(CUSTOMER_ORDERS).where(
         filter=FieldFilter("vendor_id", "==", g.user_id)
     )
-    def read_visible(ref):
-        @firestore.transactional
-        def visible(tx):
-            snap = ref.get(transaction=tx)
-            if not snap.exists:
-                return None
-            order = snap.to_dict() or {}
-            if order.get("vendor_id") != g.user_id:
-                return None
-            result = to_dict(snap)
-            result.pop("lifecycle_receipts", None)
-            result["lifecycle"] = project(order)
-            result["allowed_actions"] = []
-            try:
-                _lifecycle_guards(tx, order)
-                action = action_for(order)
-                if action:
-                    result["allowed_actions"] = [action]
-            except KhataError:
-                pass
-            return normalize_financials(result)
-        return visible(db().transaction())
-    return jsonify([value for d in query.stream()
-                    if (value := read_visible(d.reference)) is not None])
+    snap_cache = {}
+
+    class _CachedRef:
+        def __init__(self, collection_name, doc_id):
+            self._key = (collection_name, doc_id)
+
+        def get(self, transaction=None):
+            if self._key not in snap_cache:
+                snap_cache[self._key] = doc(*self._key).get()
+            return snap_cache[self._key]
+
+    def cached_lookup(collection_name, doc_id):
+        return _CachedRef(collection_name, doc_id)
+
+    items = []
+    for d in query.stream():
+        order = d.to_dict() or {}
+        if order.get("vendor_id") != g.user_id:
+            continue
+        result = to_dict(d)
+        result.pop("lifecycle_receipts", None)
+        result["lifecycle"] = project(order)
+        result["allowed_actions"] = []
+        try:
+            if order.get("refund_status") in {"processing", "retryable", "submitted", "requires_review", "completed"}:
+                raise KhataError("Refund is in progress or already processed", 409)
+            guard_order_mutation(None, order, lookup=cached_lookup)
+            if order.get("payment_method") in {"razorpay", "upi"} and order.get("payment_status") != "paid":
+                raise KhataError("Online payment must be captured before fulfillment", 409)
+            if order.get("status") not in {"pending", "confirmed", "accepted", "packed"}:
+                raise KhataError("Order is no longer eligible for preparation", 409)
+            action = action_for(order)
+            if action:
+                result["allowed_actions"] = [action]
+        except KhataError:
+            pass
+        items.append(normalize_financials(result))
+    return jsonify(items)
 
 
 def _lifecycle_guards(tx, order):
@@ -474,7 +488,12 @@ def confirm_cash_payment(order_id):
         if order.get("vendor_id") != g.user_id:
             raise KhataError("Not your order", 403)
         guard_order_mutation(tx, order, lookup=doc)
-        if order.get("payment_method") not in {"cash", "khata", "credit"}:
+        is_post_amendment_online_balance = (
+            order.get("payment_method") in {"razorpay", "upi"}
+            and _money_paise(order.get("partial_amount_paid", 0), allow_zero=True) > 0
+            and _money_paise(order.get("due_amount", 0), allow_zero=True) > 0
+        )
+        if order.get("payment_method") not in {"cash", "khata", "credit"} and not is_post_amendment_online_balance:
             raise KhataError("Online payments require provider verification", 409)
         if order.get("status") in {"cancelled", "rejected"} or order.get("refund_status"):
             raise KhataError("Order is no longer payable", 409)
