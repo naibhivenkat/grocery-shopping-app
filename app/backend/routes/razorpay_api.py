@@ -51,14 +51,32 @@ def _trusted_checkout(purpose, reference_id, user_id):
     if not targets or len(targets) > 100:
         raise ValueError("Invalid checkout batch")
     total = 0
+    unpaid_targets = []
     for snap in targets:
         data = snap.to_dict() or {}
         if data.get(owner_field) != user_id:
             raise PermissionError("Payment reference belongs to another account")
-        if data.get("status") in {"cancelled", "rejected", "completed", "active"} or data.get("payment_status") == "paid":
+        if data.get("status") in {"cancelled", "rejected", "completed", "active"}:
             raise ValueError("Payment reference is no longer payable")
-        if purpose == "order" and data.get("payment_method") not in {"upi", "razorpay"}:
-            raise ValueError("Order is not a Razorpay checkout")
+        if purpose == "order":
+            if data.get("status") == "removed":
+                continue
+            if data.get("payment_status") == "paid":
+                continue
+            if data.get("payment_method") not in {"upi", "razorpay", "cash"}:
+                raise ValueError("Order is not eligible for online checkout")
+            total_paise = _amount_paise(data.get("total_price"), allow_zero=True)
+            paid_paise = _amount_paise(data.get("partial_amount_paid", 0), allow_zero=True)
+            if total_paise is None or paid_paise is None:
+                raise ValueError("Payment reference has an invalid server price")
+            paise = max(total_paise - paid_paise, 0)
+            if paise == 0 and data.get("payment_exempt") is not True:
+                raise ValueError("Payment reference has an invalid server price")
+            unpaid_targets.append(snap)
+            total += paise
+            continue
+        if data.get("payment_status") == "paid":
+            raise ValueError("Payment reference is no longer payable")
         if purpose == "order_amendment" and (data.get("status") != "awaiting_payment" or _expired(data)):
             raise ValueError("Order amendment is no longer payable")
         if purpose == "service" and data.get("status") != "pending_payment":
@@ -69,15 +87,18 @@ def _trusted_checkout(purpose, reference_id, user_id):
             if not plan.exists:
                 raise ValueError("Subscription plan not found")
             amount = (plan.to_dict() or {}).get("price")
-        paise = _amount_paise(amount, allow_zero=purpose == "order")
-        if paise is None or (purpose == "order" and paise == 0 and data.get("payment_exempt") is not True):
+        paise = _amount_paise(amount, allow_zero=False)
+        if paise is None:
             raise ValueError("Payment reference has an invalid server price")
+        unpaid_targets.append(snap)
         total += paise
+    if not unpaid_targets:
+        raise ValueError("Payment reference is no longer payable")
     if total <= 0:
         raise ValueError("No payment is required for this order")
     if total > 10_000_000_00:
         raise ValueError("Checkout amount exceeds limit")
-    return targets, total
+    return unpaid_targets, total
 
 
 def captured_payment_matches(intent, payment):
@@ -147,7 +168,11 @@ def settle_payment_order(intent_id, payment_id, event_id=None):
                     settlement_status = "requires_review"
                 targets.append((ref, data))
             if purpose == "order":
-                amounts = [_amount_paise(data.get("total_price"), allow_zero=True) for _, data in targets]
+                amounts = []
+                for _, data in targets:
+                    tp = _amount_paise(data.get("total_price"), allow_zero=True)
+                    pp = _amount_paise(data.get("partial_amount_paid", 0), allow_zero=True)
+                    amounts.append(None if tp is None or pp is None else max(tp - pp, 0))
                 if (any(value is None for value in amounts)
                         or any(amount == 0 and data.get("payment_exempt") is not True for (_, data), amount in zip(targets, amounts))
                         or sum(value or 0 for value in amounts) != intent.get("amount_paise")):
@@ -265,12 +290,21 @@ def create_razorpay_order():
                 elif purpose == "order_amendment":
                     validate_amendment_payment(tx, data, snap.id, g.user_id)
                 price = data.get(price_field)
-                if purpose == "subscription":
-                    current_plan = doc(SUBSCRIPTION_PLANS, data.get("plan_id")).get(transaction=tx)
-                    price = (current_plan.to_dict() or {}).get("price")
-                current_paise = _amount_paise(price, allow_zero=purpose == "order")
-                if current_paise is None or (purpose == "order" and current_paise == 0 and data.get("payment_exempt") is not True):
-                    raise ValueError("Payment reference has an invalid server price")
+                if purpose == "order":
+                    tp = _amount_paise(data.get("total_price"), allow_zero=True)
+                    pp = _amount_paise(data.get("partial_amount_paid", 0), allow_zero=True)
+                    if tp is None or pp is None:
+                        raise ValueError("Payment reference has an invalid server price")
+                    current_paise = max(tp - pp, 0)
+                    if current_paise == 0 and data.get("payment_exempt") is not True:
+                        raise ValueError("Payment reference has an invalid server price")
+                else:
+                    if purpose == "subscription":
+                        current_plan = doc(SUBSCRIPTION_PLANS, data.get("plan_id")).get(transaction=tx)
+                        price = (current_plan.to_dict() or {}).get("price")
+                    current_paise = _amount_paise(price, allow_zero=False)
+                    if current_paise is None:
+                        raise ValueError("Payment reference has an invalid server price")
                 reserved_total += current_paise
                 prior_id = data.get("payment_intent_id")
                 if prior_id:
@@ -373,7 +407,16 @@ def reconcile_razorpay_intent(intent_id):
     except Exception:
         return jsonify({'detail': 'Payment status temporarily unavailable', 'retryable': True}), 503
     intent = snap.to_dict() or {} if snap.exists else {}
-    if not snap.exists or intent.get('user_id') != g.user_id:
+    authorized = snap.exists and intent.get('user_id') == g.user_id
+    if snap.exists and not authorized and intent.get('purpose') in {'order', 'order_amendment'}:
+        ref_id = intent.get('reference_id')
+        if intent.get('purpose') == 'order_amendment' and ref_id:
+            am = doc('order_amendments', ref_id).get()
+            authorized = am.exists and (am.to_dict() or {}).get('vendor_id') == g.user_id
+        elif intent.get('purpose') == 'order' and ref_id:
+            ord_snap = doc(CUSTOMER_ORDERS, ref_id).get()
+            authorized = ord_snap.exists and (ord_snap.to_dict() or {}).get('vendor_id') == g.user_id
+    if not authorized:
         return jsonify({'detail': 'Payment intent not found'}), 404
 
     def response(status, *, payment_id=None, settlement_status=None, http=200):

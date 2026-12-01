@@ -17,14 +17,17 @@ _MAX_PAISE = 1_000_000_000
 
 
 class KhataError(ValueError):
-    def __init__(self, detail, status=422):
-        self.detail, self.status = detail, status
+    def __init__(self, detail, status=422, **extra):
+        self.detail, self.status, self.extra = detail, status, extra
         super().__init__(detail)
 
 
 @khata_bp.errorhandler(KhataError)
 def _khata_error(error):
-    return jsonify({"detail": error.detail}), error.status
+    body = {"detail": error.detail}
+    if getattr(error, "extra", None):
+        body.update(error.extra)
+    return jsonify(body), error.status
 
 
 def _money_paise(value, *, allow_zero=False):

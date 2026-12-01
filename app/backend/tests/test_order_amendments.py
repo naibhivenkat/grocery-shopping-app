@@ -632,3 +632,223 @@ class AmendmentTests(unittest.TestCase):
             }, user='vendor', key='bad-line-' + str(bad_line))
             self.assertEqual(r.status_code, 422, r.json)
         self.assertEqual(self.store.data, before)
+
+    def test_v1_vendor_rate_amendment_weighted_and_paid_refund_and_invalid_price(self):
+        self.store.data[(storage.SHOP_ITEMS, 'apple')] = {
+            'vendor_id': 'vendor', 'price': 225.0, 'stock_quantity': 5000, 'name': 'Apple',
+            'selling_unit': 'kg', 'pricing_quantity': 1000, 'stock_unit': 'g',
+        }
+        res = self.post('/orders', {'item_id': 'apple', 'quantity': 200, 'quantity_unit': 'g'})
+        self.assertEqual(res.status_code, 201)
+        order_id = res.json['order_id']
+        self.assertEqual(self.store.data[(storage.CUSTOMER_ORDERS, order_id)]['total_price'], 45.0)
+
+        # Invalid/negative/zero prices rejected cleanly
+        for bad_price in (-10, 0, 'abc', True):
+            bad = self.post(f'/vendors/orders/{order_id}/amendments', {
+                'revision': 0,
+                'reason': 'Invalid rate',
+                'lines': [{'item_id': 'apple', 'quantity': 200, 'quantity_unit': 'g', 'restock_removed': False, 'unit_price': bad_price}],
+            }, user='vendor', key=f'bad-rate-{bad_price}')
+            self.assertEqual(bad.status_code, 422, bad.json)
+
+        # Valid rate increase: 0.2 kg from ₹225/kg -> ₹240/kg = ₹48.00
+        up = self.post(f'/vendors/orders/{order_id}/amendments', {
+            'revision': 0,
+            'reason': 'Market price update',
+            'lines': [{'item_id': 'apple', 'quantity': 200, 'quantity_unit': 'g', 'restock_removed': False, 'unit_price': 240.0}],
+        }, user='vendor', key='rate-up-1')
+        self.assertEqual(up.status_code, 201, up.json)
+        self.assertEqual(up.json['old_total'], 45.0)
+        self.assertEqual(up.json['new_total'], 48.0)
+        self.assertEqual(up.json['amount_due'], 48.0)
+        decided = self.post(f'/order-amendments/{up.json["uid"]}/decision', {'decision': 'accepted', 'revision': 0}, user='customer')
+        self.assertEqual(decided.status_code, 200, decided.json)
+        row = self.store.data[(storage.CUSTOMER_ORDERS, order_id)]
+        self.assertEqual(row['item_selling_price'], 240.0)
+        self.assertEqual(row['total_price'], 48.0)
+        self.assertEqual(row['due_amount'], 48.0)
+
+        # Confirm cash payment of ₹48.00, then decrease rate to ₹200/kg -> ₹40.00, refund_due ₹8.00
+        self.assertEqual(self.post(f'/vendors/orders/{order_id}/payment/confirm', user='vendor').status_code, 200)
+        down = self.post(f'/vendors/orders/{order_id}/amendments', {
+            'revision': 1,
+            'reason': 'Discounted rate',
+            'lines': [{'item_id': 'apple', 'quantity': 200, 'quantity_unit': 'g', 'restock_removed': False, 'unit_price': 200.0}],
+        }, user='vendor', key='rate-down-1')
+        self.assertEqual(down.status_code, 201, down.json)
+        self.assertEqual(down.json['new_total'], 40.0)
+        self.assertEqual(down.json['refund_due'], 8.0)
+        decided2 = self.post(f'/order-amendments/{down.json["uid"]}/decision', {'decision': 'accepted', 'revision': 1}, user='customer')
+        self.assertEqual(decided2.status_code, 200, decided2.json)
+        self.assertEqual(decided2.json['cash_refund_amount'], 8.0)
+        self.assertEqual(decided2.json['cash_refund_status'], 'pending')
+
+    def test_v3_and_cross_side_stock_reservation_and_structured_insufficient_stock(self):
+        # Physical stock: 10 kg (10000 g). Order reserves 2 kg (2000 g) -> remaining stock_quantity = 8000 g.
+        # Another order reserves 3 kg (3000 g) -> remaining stock_quantity = 5000 g (additional available = 5 kg, total = 7 kg).
+        self.store.data[(storage.SHOP_ITEMS, 'rice_kg')] = {
+            'vendor_id': 'vendor', 'price': 60.0, 'stock_quantity': 10000, 'name': 'Basmati Rice',
+            'selling_unit': 'kg', 'pricing_quantity': 1000, 'stock_unit': 'g',
+        }
+        r1 = self.post('/orders', {'item_id': 'rice_kg', 'quantity': 2000, 'quantity_unit': 'g'})
+        self.assertEqual(r1.status_code, 201)
+        order1 = r1.json['order_id']
+        r2 = self.post('/orders', {'item_id': 'rice_kg', 'quantity': 3000, 'quantity_unit': 'g'})
+        self.assertEqual(r2.status_code, 201)
+        self.assertEqual(self.store.data[(storage.SHOP_ITEMS, 'rice_kg')]['stock_quantity'], 5000)
+
+        # Vendor tries 8 kg (8000 g) -> exceeds 7 kg available (2 kg own + 5 kg free) -> structured 409
+        too_much = self.post(f'/vendors/orders/{order1}/amendments', {
+            'revision': 0,
+            'reason': 'Need 8kg',
+            'lines': [{'item_id': 'rice_kg', 'quantity': 8000, 'quantity_unit': 'g', 'restock_removed': False}],
+        }, user='vendor', key='stock-too-much')
+        self.assertEqual(too_much.status_code, 409)
+        self.assertEqual(too_much.json.get('code'), 'INSUFFICIENT_STOCK')
+        self.assertEqual(too_much.json.get('requested_quantity'), 8000)
+        self.assertEqual(too_much.json.get('available_quantity'), 7000)
+        self.assertEqual(too_much.json.get('unit'), 'g')
+
+        # Vendor proposes 6 kg (6000 g -> +4000 g) -> reserves 4000 g immediately, leaving 1000 g free
+        ok_prop = self.post(f'/vendors/orders/{order1}/amendments', {
+            'revision': 0,
+            'reason': 'Increase to 6kg',
+            'lines': [{'item_id': 'rice_kg', 'quantity': 6000, 'quantity_unit': 'g', 'restock_removed': False}],
+        }, user='vendor', key='stock-ok')
+        self.assertEqual(ok_prop.status_code, 201, ok_prop.json)
+        self.assertTrue(ok_prop.json['stock_reserved'])
+        self.assertEqual(self.store.data[(storage.SHOP_ITEMS, 'rice_kg')]['stock_quantity'], 1000)
+
+        # Another customer consumes the remaining 1000 g
+        r3 = self.post('/orders', {'item_id': 'rice_kg', 'quantity': 1000, 'quantity_unit': 'g'})
+        self.assertEqual(r3.status_code, 201)
+        self.assertEqual(self.store.data[(storage.SHOP_ITEMS, 'rice_kg')]['stock_quantity'], 0)
+
+        # Customer approves ok_prop: succeeds without double-counting stock!
+        acc = self.post(f'/order-amendments/{ok_prop.json["uid"]}/decision', {'decision': 'accepted', 'revision': 0}, user='customer')
+        self.assertEqual(acc.status_code, 200, acc.json)
+        self.assertEqual(acc.json['status'], 'applied')
+        self.assertEqual(self.store.data[(storage.CUSTOMER_ORDERS, order1)]['quantity'], 6000)
+        self.assertEqual(self.store.data[(storage.SHOP_ITEMS, 'rice_kg')]['stock_quantity'], 0)
+
+        # If vendor proposes a decrease or withdraws an increase, reserved stock is released cleanly
+        self.store.data[(storage.SHOP_ITEMS, 'rice_kg')].update({'stock_quantity': 2000, 'is_available': True})
+        prop_w = self.post(f'/vendors/orders/{order1}/amendments', {
+            'revision': 1,
+            'reason': 'Increase to 7kg',
+            'lines': [{'item_id': 'rice_kg', 'quantity': 7000, 'quantity_unit': 'g', 'restock_removed': False}],
+        }, user='vendor', key='stock-withdraw')
+        self.assertEqual(prop_w.status_code, 201)
+        self.assertEqual(self.store.data[(storage.SHOP_ITEMS, 'rice_kg')]['stock_quantity'], 1000)
+        wd = self.post(f'/order-amendments/{prop_w.json["uid"]}/withdraw', {}, user='vendor')
+        self.assertEqual(wd.status_code, 200)
+        self.assertEqual(self.store.data[(storage.SHOP_ITEMS, 'rice_kg')]['stock_quantity'], 2000)
+
+    def test_c1_c2_customer_quantity_and_add_items_requests_and_vendor_decision(self):
+        self.store.data[(storage.SHOP_ITEMS, 'tomato')] = {
+            'vendor_id': 'vendor', 'price': 40.0, 'stock_quantity': 10, 'name': 'Tomato',
+            'selling_unit': 'piece', 'pricing_quantity': 1, 'stock_unit': 'piece',
+        }
+        self.store.data[(storage.SHOP_ITEMS, 'onion')] = {
+            'vendor_id': 'vendor', 'price': 30.0, 'stock_quantity': 5, 'name': 'Onion',
+            'selling_unit': 'piece', 'pricing_quantity': 1, 'stock_unit': 'piece',
+        }
+        r = self.post('/orders', {'item_id': 'tomato', 'quantity': 2, 'quantity_unit': 'piece'})
+        self.assertEqual(r.status_code, 201)
+        order_id = r.json['order_id']
+
+        # Context returns ordered + additional stock + catalog
+        ctx_res = self.client.get(f'/orders/{order_id}/amendment-context', headers={'Authorization': 'Bearer customer'})
+        self.assertEqual(ctx_res.status_code, 200, ctx_res.json)
+        self.assertEqual(ctx_res.json['items'][0]['ordered_quantity'], 2)
+        self.assertEqual(ctx_res.json['items'][0]['additional_available'], 8)
+        catalog_ids = {i['id'] for i in ctx_res.json['catalog_items']}
+        self.assertTrue({'tomato', 'onion'}.issubset(catalog_ids))
+
+        # Customer cannot alter unit_price
+        bad_cust = self.post(f'/orders/{order_id}/amendment-requests', {
+            'revision': 0, 'kind': 'customer_quantity_request', 'reason': 'Lower price',
+            'lines': [{'item_id': 'tomato', 'quantity': 3, 'quantity_unit': 'piece', 'unit_price': 10}],
+        }, user='customer', key='cust-no-price')
+        self.assertEqual(bad_cust.status_code, 403)
+
+        # Customer submits quantity + add-item request; does NOT mutate order or stock until vendor approves
+        req = self.post(f'/orders/{order_id}/amendment-requests', {
+            'revision': 0, 'kind': 'customer_add_items_request', 'reason': 'Please add onions and 1 more tomato',
+            'lines': [
+                {'item_id': 'tomato', 'quantity': 3, 'quantity_unit': 'piece', 'restock_removed': False},
+                {'item_id': 'onion', 'quantity': 2, 'quantity_unit': 'piece', 'restock_removed': False},
+            ],
+        }, user='customer', key='cust-add-1')
+        self.assertEqual(req.status_code, 201, req.json)
+        self.assertEqual(req.json['status'], 'pending_vendor_approval')
+        self.assertFalse(req.json['stock_reserved'])
+        self.assertEqual(self.store.data[(storage.SHOP_ITEMS, 'tomato')]['stock_quantity'], 8)
+        self.assertEqual(self.store.data[(storage.SHOP_ITEMS, 'onion')]['stock_quantity'], 5)
+
+        # Customer cannot approve their own request
+        self.assertEqual(self.post(f'/order-amendments/{req.json["uid"]}/decision', {
+            'decision': 'accepted', 'revision': 0,
+        }, user='customer').status_code, 403)
+
+        # Vendor approves -> adds Onion line to same batch, updates Tomato qty, reserves/deducts stock
+        approved = self.post(f'/order-amendments/{req.json["uid"]}/decision', {
+            'decision': 'accepted', 'revision': 0,
+        }, user='vendor')
+        self.assertEqual(approved.status_code, 200, approved.json)
+        self.assertEqual(approved.json['status'], 'applied')
+        self.assertEqual(self.store.data[(storage.SHOP_ITEMS, 'tomato')]['stock_quantity'], 7)
+        self.assertEqual(self.store.data[(storage.SHOP_ITEMS, 'onion')]['stock_quantity'], 3)
+        batch_orders = [v for (c, _), v in self.store.data.items() if c == storage.CUSTOMER_ORDERS and v.get('batch_id') == approved.json['batch_id']]
+        self.assertEqual(len(batch_orders), 2)
+        self.assertEqual(round(sum(o['total_price'] for o in batch_orders), 2), 180.0)
+
+        # Delivered orders reject customer amendment requests
+        for (c, k), v in list(self.store.data.items()):
+            if c == storage.CUSTOMER_ORDERS and v.get('batch_id') == approved.json['batch_id']:
+                v['status'] = 'delivered'
+        delivered_req = self.post(f'/orders/{order_id}/amendment-requests', {
+            'revision': 1, 'kind': 'customer_quantity_request', 'reason': 'Too late',
+            'lines': [{'item_id': 'tomato', 'quantity': 4, 'quantity_unit': 'piece', 'restock_removed': False}],
+        }, user='customer', key='cust-delivered')
+        self.assertEqual(delivered_req.status_code, 409)
+
+    def test_c3_and_v2_remaining_due_razorpay_checkout_and_vendor_reconcile(self):
+        self.place('razorpay', paid=True, quantity=2)  # total = 24.70, funded = 24.70
+        row_id = self.anchor
+        # Simulate an applied cash/online order that now has a ₹15.30 remaining due balance
+        self.store.data[(storage.CUSTOMER_ORDERS, row_id)].update({
+            'total_price': 40.0,
+            'partial_amount_paid': 24.7,
+            'due_amount': 15.3,
+            'payment_status': 'partially_paid',
+            'payment_intent_id': None,
+        })
+        self.provider.order.create.return_value = {'id': 'order_rem_123'}
+        create_res = self.client.post('/razorpayApi/orders', json={
+            'purpose': 'order',
+            'reference_id': row_id,
+            'amount': 15.30,
+        }, headers={'Authorization': 'Bearer customer'})
+        self.assertEqual(create_res.status_code, 201, create_res.json)
+        self.assertEqual(create_res.json['amount'], 1530)
+
+        # Vendor checks online payment before capture -> pending, does NOT falsely mark paid
+        self.provider.order.payments.return_value = {'items': []}
+        intent_id = create_res.json['backend_order_id']
+        pending_res = self.client.post(f'/razorpayApi/intents/{intent_id}/reconcile', json={}, headers={'Authorization': 'Bearer vendor'})
+        self.assertEqual(pending_res.status_code, 200, pending_res.json)
+        self.assertEqual(pending_res.json['status'], 'pending')
+        self.assertEqual(self.store.data[(storage.CUSTOMER_ORDERS, row_id)]['payment_status'], 'partially_paid')
+
+        # Once Razorpay captures ₹15.30, vendor reconcile settles cleanly to paid / due_amount 0
+        self.provider.order.payments.return_value = {'items': [{
+            'id': 'pay_rem_456', 'order_id': create_res.json['razorpay_order_id'], 'status': 'captured',
+            'captured': True, 'currency': 'INR', 'amount': 1530,
+        }]}
+        paid_res = self.client.post(f'/razorpayApi/intents/{intent_id}/reconcile', json={}, headers={'Authorization': 'Bearer vendor'})
+        self.assertEqual(paid_res.status_code, 200, paid_res.json)
+        self.assertEqual(paid_res.json['status'], 'paid')
+        self.assertEqual(self.store.data[(storage.CUSTOMER_ORDERS, row_id)]['payment_status'], 'paid')
+        self.assertEqual(self.store.data[(storage.CUSTOMER_ORDERS, row_id)]['due_amount'], 0)

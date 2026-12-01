@@ -26,7 +26,7 @@ order_amendments_bp.register_error_handler(KhataError, _khata_error)
 AMENDMENTS = 'order_amendments'
 REFUNDS = 'order_amendment_refunds'
 QUOTAS = 'payment_refund_quotas'
-OPEN = {'pending', 'awaiting_payment'}
+OPEN = {'pending', 'awaiting_payment', 'pending_vendor_approval'}
 ACTIVE = {'pending', 'confirmed', 'packed'}
 
 
@@ -211,13 +211,13 @@ def _frozen_discount(ctx, lines):
     return allocate(eligible, min(amount, gross)), snapshot
 
 
-def _proposed_lines(tx, ctx, desired):
+def _proposed_lines(tx, ctx, desired, *, allow_price_edit=False):
     if not isinstance(desired, list) or len(desired) > 100:
         raise KhataError('lines must contain at most 100 desired products')
     old = {line['item_id']: line for line in _current_lines(ctx)}
     seen, lines, removed_flags = set(), [], {}
     for entry in desired:
-        if not isinstance(entry, dict) or set(entry) - {'item_id', 'quantity', 'quantity_unit', 'restock_removed'}:
+        if not isinstance(entry, dict) or set(entry) - {'item_id', 'quantity', 'quantity_unit', 'restock_removed', 'unit_price'}:
             raise KhataError('Each line requires item_id, canonical quantity and quantity_unit')
         identifier = _identifier(entry.get('item_id'), 'item_id')
         if identifier in seen:
@@ -244,16 +244,24 @@ def _proposed_lines(tx, ctx, desired):
             raise KhataError('New or increased product quantity is unavailable', 409)
         if not quantity:
             continue
-        price = _money_paise(basis.get('item_selling_price', basis.get('item_unit_price')) if original else product.get('price'))
+        custom_price = entry.get('unit_price')
+        if custom_price is not None:
+            if not allow_price_edit:
+                raise KhataError('Customers cannot alter item rates', 403)
+            price = _money_paise(custom_price, allow_zero=False)
+        else:
+            price = _money_paise(basis.get('item_selling_price', basis.get('item_unit_price')) if original else product.get('price'))
         gross = line_paise(price, quantity, basis)
         units = metadata(basis)
         line_id = original['uid'] if original else col(CUSTOMER_ORDERS).document().id
         data = {key: value for key, value in (original or {}).items() if key not in {'uid', 'line_id', 'total', 'quantity_label'}}
+        orig_unit_price = (original or {}).get('item_selling_price', (original or {}).get('item_unit_price'))
         data.update({'uid': line_id, 'line_id': line_id, 'item_id': identifier, 'item_name': basis.get('item_name') or product.get('name') or 'Product',
                      'item_description': basis.get('item_description') or product.get('description'),
                      'item_image_urls': basis.get('item_image_urls') or product.get('image_urls') or [],
                      'quantity': quantity, 'quantity_unit': units['stock_unit'], 'quantity_label': quantity_label(quantity, basis),
                      **units, 'item_selling_price': price / 100, 'item_unit_price': price / (100 * units['pricing_quantity']),
+                     **({'original_unit_price': orig_unit_price} if orig_unit_price is not None else {}),
                      'gross_paise': gross, 'restock_removed': restock})
         lines.append(data)
     shares, discount_snapshot = _frozen_discount(ctx, lines)
@@ -324,7 +332,22 @@ def _inventory_plan(tx, ctx, proposal, reserve_only=False, releasing=False):
             continue
         stock = _integer(stock, 'stock_quantity', zero=True)
         updated = stock - extra + returned
-        if not 0 <= updated <= 10000000:
+        if updated < 0:
+            item_meta = metadata(desired.get(identifier) or old[identifier])
+            item_name = (desired.get(identifier) or old.get(identifier) or {}).get('item_name') or product.get('name') or 'Product'
+            raise KhataError(
+                f'Insufficient stock for {item_name}: requested {after} {item_meta["stock_unit"]}, available {before + stock} {item_meta["stock_unit"]}',
+                409,
+                code='INSUFFICIENT_STOCK',
+                item_id=identifier,
+                item_name=item_name,
+                requested_quantity=after,
+                additional_requested=extra,
+                available_quantity=before + stock,
+                additional_available=stock,
+                unit=item_meta['stock_unit'],
+            )
+        if updated > 10000000:
             raise KhataError('Insufficient stock or invalid restock amount', 409)
         writes.append((ref, {'stock_quantity': updated, 'is_available': updated > 0 and product.get('disabled_by_admin') is not True,
                              'updated_at': now_iso()}))
@@ -472,12 +495,10 @@ def _apply(tx, ctx, proposal_id, proposal, financials, inventory_writes, ledger_
     return {**proposal, **changes, 'uid': proposal_id}, event
 
 
-@order_amendments_bp.post('/vendors/orders/<anchor>/amendments')
-@require_role('vendor')
-def propose(anchor):
+def _create_proposal(anchor, *, requested_by, kind, allow_price_edit, reserve_stock, initial_status):
     cleanup_expired(anchor)
     payload = _payload()
-    if set(payload) - {'revision', 'reason', 'lines'}:
+    if set(payload) - {'revision', 'reason', 'lines', 'kind'}:
         raise KhataError('Supply revision, reason and desired lines only')
     revision = _revision(payload.get('revision', 0))
     reason = _text(payload.get('reason'), 'reason', 1000)
@@ -486,7 +507,7 @@ def propose(anchor):
     key = request.headers.get('Idempotency-Key')
     if not isinstance(key, str) or not 8 <= len(key) <= 128:
         raise KhataError('Idempotency-Key must contain 8 to 128 characters')
-    fingerprint = hashlib.sha256(json.dumps({'anchor': anchor, **payload}, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    fingerprint = hashlib.sha256(json.dumps({'anchor': anchor, 'requested_by': requested_by, **payload}, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     identifier = hashlib.sha256(f'{g.user_id}:{key}'.encode()).hexdigest()
     ref = doc(AMENDMENTS, identifier)
 
@@ -494,7 +515,7 @@ def propose(anchor):
     def create(tx):
         previous = ref.get(transaction=tx)
         ctx = _load_group(tx, anchor)
-        _ensure_actor(tx, ctx, 'vendor')
+        _ensure_actor(tx, ctx, requested_by)
         if previous.exists:
             data = previous.to_dict() or {}
             if data.get('fingerprint') != fingerprint:
@@ -507,9 +528,16 @@ def propose(anchor):
             raise KhataError('Only orders before delivery may be modified', 409)
         if any((row.to_dict() or {}).get('refund_status') for row in ctx['active']):
             raise KhataError('Resolve the existing cancellation refund first', 409)
-        lines, restock = _proposed_lines(tx, ctx, payload.get('lines'))
+        original_lines = _current_lines(ctx)
+        lines, restock = _proposed_lines(tx, ctx, payload.get('lines'), allow_price_edit=allow_price_edit)
+        inv_writes, reservations = _inventory_plan(
+            tx,
+            ctx,
+            {'lines': lines, 'original_lines': original_lines, 'restock_removed': restock, 'stock_reserved': False},
+            reserve_only=True,
+        )
         finances = _financials(tx, ctx)
-        old = sum(_money_paise(line.get('total_price', 0), allow_zero=True) for line in _current_lines(ctx))
+        old = sum(_money_paise(line.get('total_price', 0), allow_zero=True) for line in original_lines)
         new = sum(line['total_paise'] for line in lines)
         if new > _MAX_PAISE:
             raise KhataError('Revised total exceeds supported limit')
@@ -520,20 +548,132 @@ def propose(anchor):
             refund = ledger_preview['repayment']
             due = min(new, _money_paise(ledger_preview['updates']['balance'], allow_zero=True))
         timestamp = now_iso()
+        stock_reserved = False
+        reserved_stock = []
+        if reserve_stock:
+            for stock_ref, stock_changes in inv_writes:
+                tx.update(stock_ref, stock_changes)
+            stock_reserved = bool(reservations)
+            reserved_stock = reservations
         data = {'anchor_order_id': anchor, 'batch_id': ctx['batch_id'], 'vendor_id': ctx['vendor_id'], 'customer_id': ctx['customer_id'],
-                'revision': revision, 'status': 'pending', 'reason': reason, 'idempotency_key': key, 'fingerprint': fingerprint,
+                'requested_by': requested_by, 'kind': kind,
+                'revision': revision, 'status': initial_status, 'reason': reason, 'idempotency_key': key, 'fingerprint': fingerprint,
                 'created_at': timestamp, 'updated_at': timestamp, 'expires_at': (datetime.now(timezone.utc) + timedelta(hours=24)).isoformat(),
                 'old_total': old / 100, 'new_total': new / 100, 'amount_due': due / 100, 'refund_due': refund / 100,
                 'refund_method': 'manual' if refund and finances['method'] in {'cash', 'khata'} else ('original_payment' if refund else None),
                 'refund_status': 'none', 'cash_refund_amount': refund / 100 if finances['method'] in {'cash', 'khata'} else 0, 'cash_refund_status': 'none',
-                'lines': lines, 'original_lines': _current_lines(ctx), 'restock_removed': restock, 'stock_reserved': False}
+                'lines': lines, 'original_lines': original_lines, 'restock_removed': restock,
+                'stock_reserved': stock_reserved, 'reserved_stock': reserved_stock}
         tx.set(ref, data)
         _hold_writes(tx, ctx, identifier)
-        event = _notice(tx, ctx['customer_id'], 'order_amendment_proposed', 'Order changes need your approval', identifier, anchor)
+        recipient = ctx['customer_id'] if requested_by == 'vendor' else ctx['vendor_id']
+        event_kind = 'order_amendment_proposed' if requested_by == 'vendor' else 'order_amendment_requested'
+        event_title = 'Order changes need your approval' if requested_by == 'vendor' else 'Customer requested order changes'
+        event = _notice(tx, recipient, event_kind, event_title, identifier, anchor)
         return {**data, 'uid': identifier}, event, 201
     body, event, status = create(db().transaction())
     deliver_push(event, lookup=doc)
     return jsonify(body), status
+
+
+@order_amendments_bp.post('/vendors/orders/<anchor>/amendments')
+@require_role('vendor')
+def propose(anchor):
+    return _create_proposal(
+        anchor,
+        requested_by='vendor',
+        kind='vendor_amendment',
+        allow_price_edit=True,
+        reserve_stock=True,
+        initial_status='pending',
+    )
+
+
+@order_amendments_bp.post('/orders/<anchor>/amendment-requests')
+@require_auth
+def request_amendment(anchor):
+    payload = _payload()
+    kind = payload.get('kind') or 'customer_quantity_request'
+    if kind not in {'customer_quantity_request', 'customer_add_items_request'}:
+        raise KhataError('Unsupported customer request kind')
+    return _create_proposal(
+        anchor,
+        requested_by='customer',
+        kind=kind,
+        allow_price_edit=False,
+        reserve_stock=False,
+        initial_status='pending_vendor_approval',
+    )
+
+
+@order_amendments_bp.get('/orders/<anchor>/amendment-context')
+@require_auth
+def amendment_context(anchor):
+    snap = doc(CUSTOMER_ORDERS, _identifier(anchor, 'order_id')).get()
+    if not snap.exists:
+        raise KhataError('Order not found', 404)
+    order = snap.to_dict() or {}
+    if g.user_id not in {order.get('vendor_id'), order.get('customer_id')}:
+        raise KhataError('This order belongs to another account', 403)
+    batch_id = order.get('batch_id')
+    rows = list(col(CUSTOMER_ORDERS).where(filter=FieldFilter('batch_id', '==', batch_id)).stream()) if batch_id else [snap]
+    active = [row for row in rows if (row.to_dict() or {}).get('status') not in {'removed', 'cancelled', 'rejected'}]
+    batch = doc('order_batches', batch_id or 'single_' + anchor).get().to_dict() or {}
+    items_ctx = []
+    ordered_by_item = {}
+    for row in active:
+        data = row.to_dict() or {}
+        item_id = data.get('item_id')
+        if not item_id:
+            continue
+        ordered_qty = int(data.get('quantity') or 0)
+        ordered_by_item[item_id] = ordered_by_item.get(item_id, 0) + ordered_qty
+        prod_snap = doc(SHOP_ITEMS, item_id).get()
+        prod = prod_snap.to_dict() or {} if prod_snap.exists else {}
+        units = metadata(data)
+        raw_stock = prod.get('stock_quantity') if prod_snap.exists else 0
+        additional_avail = int(raw_stock) if raw_stock is not None else None
+        items_ctx.append({
+            'order_id': row.id,
+            'item_id': item_id,
+            'item_name': data.get('item_name') or prod.get('name') or 'Product',
+            'ordered_quantity': ordered_qty,
+            'additional_available': additional_avail,
+            'available_quantity': (ordered_qty + additional_avail) if additional_avail is not None else None,
+            'unlimited_stock': prod_snap.exists and raw_stock is None,
+            'is_available': prod_snap.exists and prod.get('is_available') is not False and not prod.get('disabled_by_admin'),
+            'unit': units['stock_unit'],
+            'selling_unit': units['selling_unit'],
+            'pricing_quantity': units['pricing_quantity'],
+            'unit_price': data.get('item_selling_price', data.get('item_unit_price')),
+        })
+    catalog_items = []
+    for p_snap in col(SHOP_ITEMS).where(filter=FieldFilter('vendor_id', '==', order.get('vendor_id'))).stream():
+        p = p_snap.to_dict() or {}
+        if p.get('is_available') is False or p.get('disabled_by_admin') is True:
+            continue
+        raw_stock = p.get('stock_quantity')
+        if raw_stock is not None and int(raw_stock) <= 0:
+            continue
+        units = metadata(p)
+        catalog_items.append({
+            'id': p_snap.id,
+            'name': p.get('name') or 'Product',
+            'price': p.get('price'),
+            'unit': units['stock_unit'],
+            'selling_unit': units['selling_unit'],
+            'pricing_quantity': units['pricing_quantity'],
+            'stock_quantity': int(raw_stock) if raw_stock is not None else None,
+            'unlimited_stock': raw_stock is None,
+            'already_in_order': p_snap.id in ordered_by_item,
+        })
+    return jsonify({
+        'anchor_order_id': anchor,
+        'revision': int(batch.get('pricing_revision', 0)),
+        'vendor_id': order.get('vendor_id'),
+        'items': items_ctx,
+        'catalog_items': catalog_items,
+    })
 
 
 def _release(identifier, actor=None, status='expired'):
@@ -618,9 +758,20 @@ def get_amendment(identifier):
 
 
 @order_amendments_bp.post('/order-amendments/<identifier>/withdraw')
-@require_role('vendor')
+@require_auth
 def withdraw(identifier):
-    return jsonify(_release(_identifier(identifier, 'amendment_id'), 'vendor', 'withdrawn'))
+    amendment_id = _identifier(identifier, 'amendment_id')
+    snap = doc(AMENDMENTS, amendment_id).get()
+    if not snap.exists:
+        raise KhataError('Amendment not found', 404)
+    proposal = snap.to_dict() or {}
+    if proposal.get('requested_by') == 'customer':
+        if g.user_id != proposal.get('customer_id'):
+            raise KhataError('Only the requesting customer can cancel this request', 403)
+        return jsonify(_release(amendment_id, 'customer', 'cancelled'))
+    if g.user_id != proposal.get('vendor_id'):
+        raise KhataError('Only the shop owner can withdraw this proposal', 403)
+    return jsonify(_release(amendment_id, 'vendor', 'withdrawn'))
 
 
 @order_amendments_bp.post('/order-amendments/<identifier>/decision')
@@ -635,25 +786,32 @@ def decide(identifier):
     if not snapshot.exists:
         raise KhataError('Amendment not found', 404)
     preview = snapshot.to_dict() or {}
-    if g.user_id != preview.get('customer_id'):
-        raise KhataError('Only the order customer can decide', 403)
+    is_customer_request = preview.get('requested_by') == 'customer'
+    expected_actor = 'vendor' if is_customer_request else 'customer'
+    expected_uid = preview.get('vendor_id') if is_customer_request else preview.get('customer_id')
+    expected_status = 'pending_vendor_approval' if is_customer_request else 'pending'
+    if g.user_id != expected_uid:
+        raise KhataError(
+            'Only the shop owner can decide customer requests' if is_customer_request else 'Only the order customer can decide',
+            403,
+        )
     if preview.get('revision') != revision:
         raise KhataError('Amendment revision changed', 409)
     cleanup_expired(preview['anchor_order_id'])
     if payload['decision'] == 'rejected':
-        return jsonify(_release(identifier, 'customer', 'rejected'))
+        return jsonify(_release(identifier, expected_actor, 'rejected'))
 
     @firestore.transactional
     def accept(tx):
         snap = ref.get(transaction=tx)
         proposal = snap.to_dict() or {}
         ctx = _load_group(tx, proposal['anchor_order_id'])
-        _ensure_actor(tx, ctx, 'customer')
+        _ensure_actor(tx, ctx, expected_actor)
         if proposal.get('revision') != revision:
             raise KhataError('Amendment revision changed', 409)
         if proposal.get('status') in {'applied', 'awaiting_payment'}:
             return {**proposal, 'uid': identifier}, None
-        if proposal.get('status') != 'pending' or _expired(proposal):
+        if proposal.get('status') != expected_status or _expired(proposal):
             raise KhataError('Amendment expired or is no longer pending', 409)
         if ctx['revision'] != revision or ctx['batch'].get('active_amendment_id') != identifier:
             raise KhataError('Order changed; request a new proposal', 409)
@@ -666,10 +824,18 @@ def decide(identifier):
         if extra:
             for stock_ref, changes in inventory_writes:
                 tx.update(stock_ref, changes)
-            changes = {'status': 'awaiting_payment', 'amount_due': extra / 100, 'accepted_at': now_iso(),
-                       'accepted_by': g.user_id, 'stock_reserved': True, 'reserved_stock': reservations, 'updated_at': now_iso()}
+            changes = {
+                'status': 'awaiting_payment',
+                'amount_due': extra / 100,
+                'accepted_at': now_iso(),
+                'accepted_by': g.user_id,
+                'stock_reserved': bool(proposal.get('stock_reserved')) or bool(reservations),
+                'reserved_stock': proposal.get('reserved_stock') if proposal.get('stock_reserved') else reservations,
+                'updated_at': now_iso(),
+            }
             tx.set(ref, changes, merge=True)
-            event = _notice(tx, ctx['vendor_id'], 'order_amendment_awaiting_payment', 'Order changes await additional payment', identifier, ctx['anchor'])
+            notify_to = ctx['customer_id'] if is_customer_request else ctx['vendor_id']
+            event = _notice(tx, notify_to, 'order_amendment_awaiting_payment', 'Order changes await additional payment', identifier, ctx['anchor'])
             return {**proposal, **changes, 'uid': identifier}, event
         delta = new - _money_paise(proposal['old_total'], allow_zero=True)
         ledger = _ledger_plan(tx, ctx, delta, identifier) if finances['method'] == 'khata' else None
