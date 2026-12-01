@@ -478,33 +478,50 @@ def confirm_cash_payment(order_id):
             raise KhataError("Online payments require provider verification", 409)
         if order.get("status") in {"cancelled", "rejected"} or order.get("refund_status"):
             raise KhataError("Order is no longer payable", 409)
-        if order.get("payment_status") == "paid":
-            return None, order.get("receipt_number")
+        batch_id = order.get("batch_id")
+        targets = [snap]
+        if batch_id:
+            targets = list(tx.get(col(CUSTOMER_ORDERS).where(filter=FieldFilter("batch_id", "==", batch_id))))
+
+        def _is_line_settled(s_order):
+            s_amt = _money_paise(s_order.get("total_price"), allow_zero=True)
+            s_paid = _money_paise(s_order.get("partial_amount_paid", 0), allow_zero=True)
+            if s_order.get("payment_exempt") is True or s_amt == 0:
+                return s_order.get("payment_status") == "paid"
+            return s_order.get("payment_status") == "paid" and s_paid >= s_amt
+
+        if order.get("payment_status") == "paid" and _is_line_settled(order):
+            has_unsettled_sibling = any(
+                (s.to_dict() or {}).get("vendor_id") == g.user_id
+                and (s.to_dict() or {}).get("status") not in {"cancelled", "rejected", "removed"}
+                and not _is_line_settled(s.to_dict() or {})
+                for s in targets
+            )
+            if not has_unsettled_sibling:
+                return None, order.get("receipt_number")
+
         amount = _money_paise(order.get("total_price"), allow_zero=True)
         order_exempt = order.get("payment_exempt") is True
         if amount == 0 and not order_exempt:
             raise KhataError("Zero payment requires a verified order discount", 409)
 
-        if order_exempt or amount == 0:
-            batch_id = order.get("batch_id")
+        if (order_exempt or amount == 0) and not _is_line_settled(order):
             exempt_targets = [(ref, order)]
-            if batch_id:
-                sibling_snaps = list(tx.get(col(CUSTOMER_ORDERS).where(filter=FieldFilter("batch_id", "==", batch_id))))
-                for s in sibling_snaps:
-                    if s.reference.id == ref.id:
-                        continue
-                    s_order = s.to_dict() or {}
-                    if s_order.get("vendor_id") != g.user_id:
-                        continue
-                    if s_order.get("status") in {"cancelled", "rejected", "removed"}:
-                        continue
-                    if s_order.get("payment_status") == "paid":
-                        continue
-                    s_amt = _money_paise(s_order.get("total_price"), allow_zero=True)
-                    if s_order.get("payment_exempt") is True or s_amt == 0:
-                        if s_amt == 0 and s_order.get("payment_exempt") is not True:
-                            raise KhataError("Zero payment requires a verified order discount", 409)
-                        exempt_targets.append((s.reference, s_order))
+            for s in targets:
+                if s.reference.id == ref.id:
+                    continue
+                s_order = s.to_dict() or {}
+                if s_order.get("vendor_id") != g.user_id:
+                    continue
+                if s_order.get("status") in {"cancelled", "rejected", "removed"}:
+                    continue
+                if _is_line_settled(s_order):
+                    continue
+                s_amt = _money_paise(s_order.get("total_price"), allow_zero=True)
+                if s_order.get("payment_exempt") is True or s_amt == 0:
+                    if s_amt == 0 and s_order.get("payment_exempt") is not True:
+                        raise KhataError("Zero payment requires a verified order discount", 409)
+                    exempt_targets.append((s.reference, s_order))
             for t_ref, t_order in exempt_targets:
                 tx.update(t_ref, legacy_patch(t_order, {
                     "payment_status": "paid",
@@ -513,11 +530,6 @@ def confirm_cash_payment(order_id):
                     "updated_at": now_iso()
                 }))
             return None, None
-
-        batch_id = order.get("batch_id")
-        targets = [snap]
-        if batch_id:
-            targets = list(tx.get(col(CUSTOMER_ORDERS).where(filter=FieldFilter("batch_id", "==", batch_id))))
 
         valid_payable_targets = []
         valid_exempt_targets = []
@@ -528,24 +540,24 @@ def confirm_cash_payment(order_id):
                 continue
             if s_order.get("status") in {"cancelled", "rejected", "removed"}:
                 continue
-            if s_order.get("payment_status") == "paid":
+            if _is_line_settled(s_order):
                 continue
             amt = _money_paise(s_order.get("total_price"), allow_zero=True)
+            already_paid = _money_paise(s_order.get("partial_amount_paid", 0), allow_zero=True)
+            remaining = max(amt - already_paid, 0)
             is_exempt = s_order.get("payment_exempt") is True
             if amt == 0:
                 if not is_exempt:
                     raise KhataError("Zero payment requires a verified order discount", 409)
                 valid_exempt_targets.append((s.reference, s_order))
-            else:
-                if is_exempt:
-                    valid_exempt_targets.append((s.reference, s_order))
-                else:
-                    valid_payable_targets.append((s.reference, s_order, amt))
-                    total_payable_amount += amt
+            elif is_exempt:
+                valid_exempt_targets.append((s.reference, s_order))
+            elif remaining > 0:
+                valid_payable_targets.append((s.reference, s_order, amt))
+                total_payable_amount += remaining
 
         if not valid_payable_targets and not valid_exempt_targets:
-            valid_payable_targets = [(ref, order, amount)]
-            total_payable_amount = amount
+            return None, order.get("receipt_number")
 
         if total_payable_amount == 0:
             for t_ref, t_order in valid_exempt_targets:
@@ -558,7 +570,8 @@ def confirm_cash_payment(order_id):
             return None, None
 
         timestamp = now_iso()
-        receipt_no = f"REC-{timestamp[:7].replace('-', '')}-{ref.id[:6].upper()}"
+        receipt_target_ref = valid_payable_targets[0][0]
+        receipt_no = f"REC-{timestamp[:7].replace('-', '')}-{receipt_target_ref.id[:6].upper()}"
         khata_ledger_id = order.get("khata_ledger_id")
         ledger_ref = None
         ledger_data = None
@@ -571,7 +584,9 @@ def confirm_cash_payment(order_id):
                 ledger_data = ledger_snap.to_dict() or {}
                 current_bal = _money_paise(ledger_data.get("balance", 0), allow_zero=True)
                 new_bal = max(0, current_bal - total_payable_amount)
-        cash_writes = cash_collection_plan(tx, order, lookup=doc, collection=col)
+        cash_writes = cash_collection_plan(
+            tx, order, lookup=doc, collection=col, collected_paise=total_payable_amount
+        )
 
         if ledger_ref and ledger_data is not None:
             tx.update(ledger_ref, {"balance": new_bal / 100, "updated_at": timestamp})

@@ -93,10 +93,10 @@ def lookup_ledger_txn(transaction, vendor_id, customer_id):
     return canonical, {}, False
 
 
-def _parties_txn(transaction, vendor_id, customer_id):
+def _parties_txn(transaction, vendor_id, customer_id, *, allow_same_party=False):
     vendor_id = _identifier(vendor_id, "vendor_id")
     customer_id = _identifier(customer_id, "customer_id")
-    if vendor_id == customer_id:
+    if not allow_same_party and vendor_id == customer_id:
         raise KhataError("A customer ledger requires a different shop owner", 404)
     vendor = doc(USERS, vendor_id).get(transaction=transaction)
     customer = doc(USERS, customer_id).get(transaction=transaction)

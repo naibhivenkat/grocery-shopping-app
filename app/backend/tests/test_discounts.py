@@ -355,6 +355,40 @@ class DiscountCheckoutTests(unittest.TestCase):
             self.assertNotIn('receipt_number', entry)
         self.assertFalse(any(event['type'] == 'order_payment' for event in self.values(storage.NOTIFICATIONS)))
 
+    def test_partially_paid_batch_and_concurrent_cash_confirmation(self):
+        from concurrent.futures import ThreadPoolExecutor
+        response = self.batch()
+        first_id, second_id = response.json['order_ids']
+        # Simulate batch where first item (Rice ₹24.70) was already paid, second item (Milk ₹20.00) still due
+        self.store.data[(storage.CUSTOMER_ORDERS, first_id)].update({
+            'payment_status': 'paid', 'partial_amount_paid': 24.7, 'due_amount': 0.0, 'receipt_number': 'REC-OLD',
+        })
+        self.store.data[('order_batches', response.json['batch_id'])]['cash_received_paise'] = 2470
+
+        def confirm_once(_):
+            with self.app.test_client() as client:
+                return client.post(
+                    f'/vendors/orders/{first_id}/payment/confirm',
+                    headers={'Authorization': 'Bearer vendor'},
+                ).status_code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            statuses = list(pool.map(confirm_once, range(2)))
+        self.assertEqual(statuses, [200, 200])
+
+        first = self.store.data[(storage.CUSTOMER_ORDERS, first_id)]
+        second = self.store.data[(storage.CUSTOMER_ORDERS, second_id)]
+        self.assertEqual(first['partial_amount_paid'], 24.7)
+        self.assertEqual(second['payment_status'], 'paid')
+        self.assertEqual(second['partial_amount_paid'], 20.0)
+        self.assertEqual(second['due_amount'], 0.0)
+        self.assertIn('receipt_number', second)
+        self.assertEqual(self.store.data[('order_batches', response.json['batch_id'])]['cash_received_paise'], 4470)
+
+        events = [e for e in self.values(storage.NOTIFICATIONS) if e['type'] == 'order_payment']
+        self.assertEqual(len(events), 1)
+        self.assertIn('20.00', events[0]['body'])
+
 
 class ManualDiscountTests(unittest.TestCase):
     setUp = bill_fixture.BillingImportTests.setUp

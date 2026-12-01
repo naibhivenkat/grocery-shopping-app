@@ -80,7 +80,8 @@ def _load_group(tx, anchor):
 def _ensure_actor(tx, ctx, owner):
     if g.user_id != ctx[owner + '_id']:
         raise KhataError('This order belongs to another account', 403)
-    _parties_txn(tx, ctx['vendor_id'], ctx['customer_id'])
+    is_khata = ctx['order'].get('payment_method') in {'khata', 'credit'}
+    _parties_txn(tx, ctx['vendor_id'], ctx['customer_id'], allow_same_party=not is_khata)
 
 
 def guard_order_mutation(tx, order, *, lookup=None):
@@ -417,7 +418,7 @@ def _apply(tx, ctx, proposal_id, proposal, financials, inventory_writes, ledger_
                      'vendor_name': ctx['order'].get('vendor_name'), 'customer_name': ctx['order'].get('customer_name'),
                      **{key: ctx['order'].get(key) for key in ('vendor_owner_name', 'vendor_phone', 'vendor_email', 'vendor_shop_description')},
                      'payment_method': ctx['order'].get('payment_method'), 'payment_exempt': net == 0,
-                     'payment_status': 'paid' if method in {'razorpay', 'upi'} or (method == 'cash' and due == 0) or net == 0 else 'pending',
+                     'payment_status': 'paid' if method in {'razorpay', 'upi'} or due == 0 or net == 0 else ('partially_paid' if method == 'cash' and paid > 0 and net - paid > 0 else 'pending'),
                      'partial_amount_paid': paid / 100 if method != 'khata' else 0,
                      'due_amount': khata_due.get(line['line_id'], 0) / 100 if method == 'khata' else (net - paid) / 100,
                      'pricing_revision': revision, 'amendment_pending': False, 'current_amendment_id': None,
@@ -772,7 +773,7 @@ def process_refund_job(job_id, actor_id):
         job = snap.to_dict() or {}
         if job.get('vendor_id') != actor_id:
             raise KhataError('Not your adjustment refund', 403)
-        _parties_txn(tx, job['vendor_id'], job['customer_id'])
+        _parties_txn(tx, job['vendor_id'], job['customer_id'], allow_same_party=True)
         if job.get('status') in {'completed', 'requires_review'}:
             return {**job, 'skip': True}
         if job.get('status') == 'processing':
@@ -898,7 +899,7 @@ def confirm_manual_refund(identifier):
     return jsonify(body)
 
 
-def cash_collection_plan(tx, order, *, lookup=None, collection=None):
+def cash_collection_plan(tx, order, *, lookup=None, collection=None, collected_paise=None):
     """Return writes for newly received cash, retaining the original receipt trail."""
     batch_id = order.get('batch_id')
     if not batch_id:
@@ -910,9 +911,12 @@ def cash_collection_plan(tx, order, *, lookup=None, collection=None):
     received = batch.get('cash_received_paise')
     if received is None:
         received = sum(_money_paise((row.to_dict() or {}).get('partial_amount_paid', 0), allow_zero=True) for row in rows)
-    current = _money_paise(order.get('partial_amount_paid', 0), allow_zero=True)
-    total = _money_paise(order.get('total_price', 0), allow_zero=True)
-    extra = max(total - current, 0)
+    if collected_paise is None:
+        current = _money_paise(order.get('partial_amount_paid', 0), allow_zero=True)
+        total = _money_paise(order.get('total_price', 0), allow_zero=True)
+        extra = max(total - current, 0)
+    else:
+        extra = max(int(collected_paise), 0)
     if not extra:
         return []
     if type(received) is not int or not 0 <= received + extra <= _MAX_PAISE:
@@ -929,7 +933,8 @@ def cancel_group_with_refunds(anchor, actor_id):
         ctx = _load_group(tx, anchor)
         if ctx['vendor_id'] != actor_id:
             raise KhataError('Not your order', 403)
-        _parties_txn(tx, ctx['vendor_id'], ctx['customer_id'])
+        is_khata = ctx['order'].get('payment_method') in {'khata', 'credit'}
+        _parties_txn(tx, ctx['vendor_id'], ctx['customer_id'], allow_same_party=not is_khata)
         previous_id = ctx['batch'].get('cancel_amendment_id')
         if previous_id:
             previous = doc(AMENDMENTS, previous_id).get(transaction=tx)

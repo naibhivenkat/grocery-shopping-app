@@ -473,3 +473,162 @@ class AmendmentTests(unittest.TestCase):
         self.assertEqual(self.row()['status'], 'removed')
         self.provider.order.create.assert_not_called()
         self.provider.payment.refund.assert_not_called()
+
+    def test_unpaid_increase_and_decrease_reconcile_totals(self):
+        self.place('cash', quantity=2)
+        inc = self.propose([self.desired(5)])
+        self.assertEqual(inc.status_code, 201, inc.json)
+        applied_inc = self.decide(inc)
+        self.assertEqual(applied_inc.status_code, 200, applied_inc.json)
+        self.assertEqual(self.row()['quantity'], 5)
+        self.assertEqual(self.row()['total_price'], 61.75)
+        self.assertEqual(self.row()['due_amount'], 61.75)
+        self.assertEqual(self.row()['partial_amount_paid'], 0.0)
+
+        dec = self.propose([self.desired(3)], revision=1)
+        self.assertEqual(dec.status_code, 201, dec.json)
+        applied_dec = self.decide(dec)
+        self.assertEqual(applied_dec.status_code, 200, applied_dec.json)
+        self.assertEqual(self.row()['quantity'], 3)
+        self.assertEqual(self.row()['total_price'], 37.05)
+        self.assertEqual(self.row()['due_amount'], 37.05)
+
+    def test_partially_paid_cash_batch_increase_and_decrease_with_measurement_and_self_order(self):
+        # Set up a self-ordered (vendor == customer) partially paid cash batch matching Apple (0.1kg @ ₹225/kg) + Banana (1pc @ ₹6)
+        self.store.data[(storage.SHOP_ITEMS, 'apple')] = {
+            'vendor_id': 'vendor', 'price': 225.0, 'stock_quantity': 5000, 'name': 'Apple',
+            'selling_unit': 'kg', 'pricing_quantity': 1000, 'stock_unit': 'g',
+        }
+        self.store.data[(storage.SHOP_ITEMS, 'banana')] = {
+            'vendor_id': 'vendor', 'price': 6.0, 'stock_quantity': 20, 'name': 'Banana',
+            'selling_unit': 'piece', 'pricing_quantity': 1, 'stock_unit': 'piece',
+        }
+        batch_res = self.post('/orders/batch', {
+            'payment_method': 'cash',
+            'items': [
+                {'item_id': 'apple', 'quantity': 100, 'quantity_unit': 'g'},
+                {'item_id': 'banana', 'quantity': 1, 'quantity_unit': 'piece'},
+            ],
+        }, user='vendor')
+        self.assertEqual(batch_res.status_code, 201, batch_res.json)
+        apple_id, banana_id = batch_res.json['order_ids']
+        # Simulate partially paid state where Apple (₹22.50) is paid and Banana (₹6.00) is pending
+        apple_row = self.store.data[(storage.CUSTOMER_ORDERS, apple_id)]
+        apple_row.update({'payment_status': 'paid', 'partial_amount_paid': 22.5, 'due_amount': 0.0, 'receipt_number': 'REC-PART1'})
+        self.store.data[('order_batches', batch_res.json['batch_id'])]['cash_received_paise'] = 2250
+        self.anchor = apple_id
+
+        # 1. Quantity increase: Apple 0.1kg -> 0.2kg (₹45.00), Banana stays 1pc (₹6.00) -> New Total ₹51.00, Paid ₹22.50, Due ₹28.50
+        inc_prop = self.post(f'/vendors/orders/{apple_id}/amendments', {
+            'revision': 0,
+            'reason': 'Customer requested 200g apples',
+            'lines': [
+                {'item_id': 'apple', 'quantity': 200, 'quantity_unit': 'g', 'restock_removed': False},
+                {'item_id': 'banana', 'quantity': 1, 'quantity_unit': 'piece', 'restock_removed': False},
+            ],
+        }, user='vendor', key='self-cash-inc')
+        self.assertEqual(inc_prop.status_code, 201, inc_prop.json)
+        self.assertEqual(inc_prop.json['old_total'], 28.5)
+        self.assertEqual(inc_prop.json['new_total'], 51.0)
+        self.assertEqual(inc_prop.json['amount_due'], 28.5)
+
+        decided_inc = self.post('/order-amendments/' + inc_prop.json['uid'] + '/decision', {
+            'decision': 'accepted', 'revision': 0,
+        }, user='vendor')
+        self.assertEqual(decided_inc.status_code, 200, decided_inc.json)
+        apple_after = self.store.data[(storage.CUSTOMER_ORDERS, apple_id)]
+        banana_after = self.store.data[(storage.CUSTOMER_ORDERS, banana_id)]
+        self.assertEqual(apple_after['quantity'], 200)
+        self.assertEqual(round(apple_after['total_price'] + banana_after['total_price'], 2), 51.0)
+        self.assertEqual(round(apple_after['partial_amount_paid'] + banana_after['partial_amount_paid'], 2), 22.5)
+        self.assertEqual(round(apple_after['due_amount'] + banana_after['due_amount'], 2), 28.5)
+        self.assertEqual(apple_after['payment_status'], 'partially_paid')
+
+        # 2. Confirm remaining cash balance (₹28.50) and verify exact cash collection
+        confirm_res = self.post(f'/vendors/orders/{apple_id}/payment/confirm', user='vendor')
+        self.assertEqual(confirm_res.status_code, 200, confirm_res.json)
+        self.assertIsNotNone(confirm_res.json.get('receipt_number'))
+        self.assertEqual(self.store.data[('order_batches', batch_res.json['batch_id'])]['cash_received_paise'], 5100)
+        self.assertEqual(self.store.data[(storage.CUSTOMER_ORDERS, apple_id)]['due_amount'], 0)
+        self.assertEqual(self.store.data[(storage.CUSTOMER_ORDERS, banana_id)]['due_amount'], 0)
+        self.assertEqual(self.store.data[(storage.CUSTOMER_ORDERS, apple_id)]['payment_status'], 'paid')
+
+        # 3. Quantity decrease below paid amount: Apple 200g -> 50g (₹11.25), Banana -> 1pc (₹6.00) -> New Total ₹17.25, Refund Due ₹33.75
+        dec_prop = self.post(f'/vendors/orders/{apple_id}/amendments', {
+            'revision': 1,
+            'reason': 'Only 50g left',
+            'lines': [
+                {'item_id': 'apple', 'quantity': 50, 'quantity_unit': 'g', 'restock_removed': False},
+                {'item_id': 'banana', 'quantity': 1, 'quantity_unit': 'piece', 'restock_removed': False},
+            ],
+        }, user='vendor', key='self-cash-dec')
+        self.assertEqual(dec_prop.status_code, 201, dec_prop.json)
+        self.assertEqual(dec_prop.json['new_total'], 17.25)
+        self.assertEqual(dec_prop.json['refund_due'], 33.75)
+        decided_dec = self.post('/order-amendments/' + dec_prop.json['uid'] + '/decision', {
+            'decision': 'accepted', 'revision': 1,
+        }, user='vendor')
+        self.assertEqual(decided_dec.status_code, 200, decided_dec.json)
+        self.assertEqual(decided_dec.json['cash_refund_amount'], 33.75)
+        self.assertEqual(decided_dec.json['cash_refund_status'], 'pending')
+
+    def test_partially_paid_khata_increase_and_decrease_reconciles_ledger_and_rejects_self_khata(self):
+        # Verify Khata still strictly forbids self-orders (vendor == customer)
+        self.store.data[(storage.CUSTOMER_ORDERS, 'bad_khata')] = {
+            'customer_id': 'vendor', 'vendor_id': 'vendor', 'item_id': 'rice', 'quantity': 1,
+            'total_price': 12.35, 'payment_method': 'khata', 'status': 'pending', 'pricing_revision': 0,
+        }
+        self.assertEqual(self.post('/vendors/orders/bad_khata/amendments', {
+            'revision': 0, 'reason': 'Test', 'lines': [self.desired(2)],
+        }, user='vendor', key='self-khata-rejected').status_code, 404)
+
+        self.ledger(balance=0)
+        res = self.place('khata', quantity=4)  # 4 * 12.35 = 49.40 -> ledger balance = 49.40
+        self.assertEqual(self.store.data[(storage.KHATA_LEDGERS, 'legacy')]['balance'], 49.4)
+        # Customer partially pays ₹20.00 against Khata -> balance = 29.40
+        self.store.data[(storage.KHATA_LEDGERS, 'legacy')]['balance'] = 29.4
+
+        # Quantity increase: 4 -> 6 (₹74.10, delta +24.70) -> ledger balance = 54.10
+        inc_prop = self.propose([self.desired(6)])
+        self.assertEqual(inc_prop.status_code, 201, inc_prop.json)
+        inc_dec = self.decide(inc_prop)
+        self.assertEqual(inc_dec.status_code, 200, inc_dec.json)
+        self.assertEqual(self.store.data[(storage.KHATA_LEDGERS, 'legacy')]['balance'], 54.1)
+        self.assertEqual(self.row()['total_price'], 74.1)
+        self.assertEqual(self.row()['due_amount'], 54.1)
+        txns = [t for t in self.values(storage.KHATA_TRANSACTIONS) if t.get('amendment_id') == inc_prop.json['uid']]
+        self.assertEqual((txns[0]['type'], txns[0]['amount']), ('credit', 24.7))
+
+        # Quantity decrease: 6 -> 1 (₹12.35, delta -61.75) -> balance becomes 0, repayment 7.65
+        dec_prop = self.propose([self.desired(1)], revision=1)
+        self.assertEqual(dec_prop.status_code, 201, dec_prop.json)
+        dec_dec = self.decide(dec_prop)
+        self.assertEqual(dec_dec.status_code, 200, dec_dec.json)
+        self.assertEqual(self.store.data[(storage.KHATA_LEDGERS, 'legacy')]['balance'], 0.0)
+        self.assertEqual(self.row()['total_price'], 12.35)
+        self.assertEqual(self.row()['due_amount'], 0.0)
+        self.assertEqual(self.row()['payment_status'], 'paid')
+        self.assertEqual(dec_dec.json['cash_refund_amount'], 7.65)
+        txns_dec = [t for t in self.values(storage.KHATA_TRANSACTIONS) if t.get('amendment_id') == dec_prop.json['uid']]
+        self.assertEqual((txns_dec[0]['type'], txns_dec[0]['amount']), ('debit', 54.1))
+
+    def test_invalid_quantity_and_unit_rejected_without_mutation(self):
+        self.store.data[(storage.SHOP_ITEMS, 'apple')] = {
+            'vendor_id': 'vendor', 'price': 225.0, 'stock_quantity': 5000, 'name': 'Apple',
+            'selling_unit': 'kg', 'pricing_quantity': 1000, 'stock_unit': 'g',
+        }
+        res = self.post('/orders', {'item_id': 'apple', 'quantity': 100, 'quantity_unit': 'g'})
+        self.assertEqual(res.status_code, 201)
+        order_id = res.json['order_id']
+        before = copy.deepcopy(self.store.data)
+        for bad_line in (
+            {'item_id': 'apple', 'quantity': -5, 'quantity_unit': 'g', 'restock_removed': False},
+            {'item_id': 'apple', 'quantity': True, 'quantity_unit': 'g', 'restock_removed': False},
+            {'item_id': 'apple', 'quantity': 100, 'quantity_unit': 'kg', 'restock_removed': False},
+            {'item_id': 'apple', 'quantity': 100, 'quantity_unit': 'piece', 'restock_removed': False},
+        ):
+            r = self.post(f'/vendors/orders/{order_id}/amendments', {
+                'revision': 0, 'reason': 'Bad unit or qty', 'lines': [bad_line],
+            }, user='vendor', key='bad-line-' + str(bad_line))
+            self.assertEqual(r.status_code, 422, r.json)
+        self.assertEqual(self.store.data, before)

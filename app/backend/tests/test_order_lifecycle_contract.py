@@ -756,3 +756,75 @@ class OrderManagementIntegrationAcceptanceTests(unittest.TestCase):
         self.assertEqual(h.store.data['customer_orders', h.anchor]['status'], 'cancelled')
         self.assertEqual(h.store.data['customer_orders', h.anchor].get('cancellation_reason'), 'Item out of stock')
 
+    def test_full_status_progression_batch_readiness_and_failure_rollback(self):
+        import copy
+        h = self._harness()
+        res = h.batch()
+        self.assertEqual(res.status_code, 201)
+        first_id, second_id = res.json['order_ids']
+
+        # Invalid jump pending -> delivered rejected
+        self.assertEqual(h.client.put(
+            f'/vendors/orders/{first_id}/status',
+            json={'status': 'delivered'},
+            headers={'Authorization': 'Bearer vendor'},
+        ).status_code, 409)
+
+        # Native lifecycle progression: Pending -> Confirm -> Packed on both batch items
+        for oid in (first_id, second_id):
+            r_accept = h.post(
+                f'/vendors/orders/{oid}/lifecycle-actions',
+                {'action': 'accept', 'expected_revision': 0, 'request_id': f'acc-{oid}'},
+                user='vendor',
+            )
+            self.assertEqual(r_accept.status_code, 200, r_accept.json)
+            r_prep = h.post(
+                f'/vendors/orders/{oid}/lifecycle-actions',
+                {'action': 'start_preparing', 'expected_revision': 1, 'request_id': f'prep-{oid}'},
+                user='vendor',
+            )
+            self.assertEqual(r_prep.status_code, 200, r_prep.json)
+
+        # Packed only on first item -> Delivered must still be rejected because sibling is preparing
+        r_ready_1 = h.post(
+            f'/vendors/orders/{first_id}/lifecycle-actions',
+            {'action': 'mark_ready', 'expected_revision': 2, 'request_id': f'ready-{first_id}'},
+            user='vendor',
+        )
+        self.assertEqual(r_ready_1.status_code, 200, r_ready_1.json)
+        self.assertEqual(h.client.put(
+            f'/vendors/orders/{first_id}/status',
+            json={'status': 'delivered'},
+            headers={'Authorization': 'Bearer vendor'},
+        ).status_code, 409)
+
+        # Mark second item ready too
+        r_ready_2 = h.post(
+            f'/vendors/orders/{second_id}/lifecycle-actions',
+            {'action': 'mark_ready', 'expected_revision': 2, 'request_id': f'ready-{second_id}'},
+            user='vendor',
+        )
+        self.assertEqual(r_ready_2.status_code, 200, r_ready_2.json)
+
+        # Simulated DB failure leaves original state intact
+        before = copy.deepcopy(h.store.data)
+        h.store.fail_commit = True
+        with self.assertRaisesRegex(RuntimeError, 'simulated write failure'):
+            h.client.put(
+                f'/vendors/orders/{first_id}/status',
+                json={'status': 'delivered'},
+                headers={'Authorization': 'Bearer vendor'},
+            )
+        h.store.fail_commit = False
+        self.assertEqual(h.store.data, before)
+
+        # Both items transition cleanly to Delivered
+        for oid in (first_id, second_id):
+            res_deliv = h.client.put(
+                f'/vendors/orders/{oid}/status',
+                json={'status': 'delivered'},
+                headers={'Authorization': 'Bearer vendor'},
+            )
+            self.assertEqual(res_deliv.status_code, 200, res_deliv.json)
+            self.assertEqual(h.store.data['customer_orders', oid]['status'], 'delivered')
+
