@@ -1046,6 +1046,107 @@ class AmendmentTests(unittest.TestCase):
         self.assertIsNotNone(c_cash.json['receipt_number'])
         self.assertEqual(self.store.data[(storage.CUSTOMER_ORDERS, cash_order_id)]['payment_status'], 'paid')
 
+    def test_khata_consistency_repair_voided_and_concurrent_batch(self):
+        from routes import khata as khata_routes
+        self.app.register_blueprint(khata_routes.khata_bp)
+        for name, value in (('doc', self.store.doc), ('col', self.store.col), ('db', lambda: self.store)):
+            current = patch.object(khata_routes, name, value)
+            current.start()
+            self.addCleanup(current.stop)
+
+        self.store.data[(storage.SHOP_ITEMS, 'apple')] = {
+            'vendor_id': 'vendor', 'price': 40.0, 'stock_quantity': 100, 'name': 'Apple',
+            'selling_unit': 'piece', 'pricing_quantity': 1, 'stock_unit': 'piece',
+        }
+        self.store.data[(storage.SHOP_ITEMS, 'banana')] = {
+            'vendor_id': 'vendor', 'price': 25.0, 'stock_quantity': 100, 'name': 'Banana',
+            'selling_unit': 'piece', 'pricing_quantity': 1, 'stock_unit': 'piece',
+        }
+
+        # 1. Batch with 2 lines: concurrent record_khata_order_payment creates exactly 1 credit & 65.0 balance
+        b_res = self.post('/orders/batch', {
+            'items': [
+                {'item_id': 'apple', 'quantity': 1, 'quantity_unit': 'piece'},
+                {'item_id': 'banana', 'quantity': 1, 'quantity_unit': 'piece'},
+            ],
+            'payment_method': 'cash',
+        }, user='customer', key='batch-khata-conc-1')
+        self.assertEqual(b_res.status_code, 201, b_res.json)
+        oid1, oid2 = b_res.json['order_ids']
+
+        def call_khata(target_oid):
+            with self.app.test_client() as c:
+                return c.post(
+                    f'/vendors/orders/{target_oid}/payment/khata',
+                    json={},
+                    headers={'Authorization': 'Bearer vendor'},
+                )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            res_list = list(pool.map(call_khata, [oid1, oid2]))
+        self.assertEqual([r.status_code for r in res_list], [200, 200])
+        ledger_id = res_list[0].json['ledger_id']
+        self.assertEqual(self.store.data[(storage.KHATA_LEDGERS, ledger_id)]['balance'], 65.0)
+        txns = [v for (c, _), v in self.store.data.items() if c == storage.KHATA_TRANSACTIONS and v.get('ledger_id') == ledger_id]
+        self.assertEqual(len([t for t in txns if t['type'] == 'credit' and t.get('status') == 'confirmed']), 1)
+
+        # 2. Mixed/overlapping batch: simulate oid2 reverted to cash (no credit allocation) while oid1 stays on Khata
+        # Remove oid2 from the credit's order_allocations and set oid2 back to cash pending
+        for (c, k), v in list(self.store.data.items()):
+            if c == storage.KHATA_TRANSACTIONS and v.get('ledger_id') == ledger_id and v.get('type') == 'credit':
+                v['order_ids'] = [oid1]
+                v['order_allocations'] = {oid1: 40.0}
+                v['amount'] = 40.0
+        self.store.data[(storage.KHATA_LEDGERS, ledger_id)]['balance'] = 40.0
+        self.store.data[(storage.CUSTOMER_ORDERS, oid2)].update({
+            'payment_method': 'cash', 'khata_ledger_id': None, 'khata_credited_paise': 0,
+        })
+        k_mix = self.post(f'/vendors/orders/{oid2}/payment/khata', user='vendor')
+        self.assertEqual(k_mix.status_code, 200, k_mix.json)
+        self.assertFalse(k_mix.json['already_on_khata'])
+        self.assertEqual(k_mix.json['amount'], 25.0)
+        self.assertEqual(self.store.data[(storage.KHATA_LEDGERS, ledger_id)]['balance'], 65.0)
+
+        # 3. Order marked Khata in order doc, but missing ledger credit -> creates missing credit (not already_on_khata)
+        r3 = self.post('/orders', {'item_id': 'apple', 'quantity': 1, 'quantity_unit': 'piece', 'payment_method': 'cash'}, user='customer')
+        self.assertEqual(r3.status_code, 201)
+        oid3 = r3.json['order_id']
+        self.store.data[(storage.CUSTOMER_ORDERS, oid3)].update({
+            'payment_method': 'khata', 'khata_ledger_id': ledger_id, 'due_amount': 40.0,
+        })
+        k_missing = self.post(f'/vendors/orders/{oid3}/payment/khata', user='vendor')
+        self.assertEqual(k_missing.status_code, 200, k_missing.json)
+        self.assertFalse(k_missing.json['already_on_khata'])
+        self.assertEqual(k_missing.json['amount'], 40.0)
+        self.assertEqual(self.store.data[(storage.KHATA_LEDGERS, ledger_id)]['balance'], 105.0)
+
+        # 4. Existing ledger credit with stale order fields -> repairs order fields without adding duplicate credit
+        self.store.data[(storage.CUSTOMER_ORDERS, oid3)].update({
+            'payment_method': 'cash', 'khata_ledger_id': None, 'khata_credited_paise': 0, 'due_amount': 0,
+        })
+        k_repair = self.post(f'/vendors/orders/{oid3}/payment/khata', user='vendor')
+        self.assertEqual(k_repair.status_code, 200, k_repair.json)
+        self.assertTrue(k_repair.json['repaired_order_fields'])
+        self.assertEqual(self.store.data[(storage.KHATA_LEDGERS, ledger_id)]['balance'], 105.0)
+        self.assertEqual(self.store.data[(storage.CUSTOMER_ORDERS, oid3)]['payment_method'], 'khata')
+        self.assertEqual(self.store.data[(storage.CUSTOMER_ORDERS, oid3)]['due_amount'], 40.0)
+
+        # 5. Voided transaction -> re-recording Khata creates a new confirmed credit without colliding
+        oid3_txn_id = k_missing.json['transaction_id']
+        self.store.data[(storage.KHATA_TRANSACTIONS, oid3_txn_id)]['status'] = 'voided'
+        self.store.data[(storage.KHATA_LEDGERS, ledger_id)]['balance'] = 65.0
+        k_re = self.post(f'/vendors/orders/{oid3}/payment/khata', user='vendor')
+        self.assertEqual(k_re.status_code, 200, k_re.json)
+        self.assertFalse(k_re.json['already_on_khata'])
+        self.assertNotEqual(k_re.json['transaction_id'], oid3_txn_id)
+        self.assertEqual(self.store.data[(storage.KHATA_LEDGERS, ledger_id)]['balance'], 105.0)
+
+        # Ledger transactions endpoint returns all active credits
+        tx_resp = self.client.get(f'/khata/ledgers/{ledger_id}/transactions', headers={'Authorization': 'Bearer vendor'})
+        self.assertEqual(tx_resp.status_code, 200)
+        confirmed_credits = [t for t in tx_resp.json if t['type'] == 'credit' and t['status'] == 'confirmed']
+        self.assertEqual(sum(t['amount'] for t in confirmed_credits), 105.0)
+
     def test_delivered_order_rejects_item_changes_but_allows_payment_settlement(self):
         self.store.data[(storage.SHOP_ITEMS, 'apple')] = {
             'vendor_id': 'vendor', 'price': 40.0, 'stock_quantity': 100, 'name': 'Apple',

@@ -1044,9 +1044,7 @@ def record_khata_order_payment(order_id):
         targets = list(tx.get(col(CUSTOMER_ORDERS).where(filter=FieldFilter("batch_id", "==", batch_id)))) if batch_id else [snap]
 
         unpaid_lines = []
-        not_yet_on_khata = []
         total_due = 0
-        credit_due = 0
         for s in targets:
             s_order = s.to_dict() or {}
             if s_order.get("vendor_id") != g.user_id or s_order.get("status") in {"cancelled", "rejected", "removed"}:
@@ -1060,9 +1058,6 @@ def record_khata_order_payment(order_id):
                 continue
             unpaid_lines.append((s.reference, s_order, remaining, already_paid))
             total_due += remaining
-            if s_order.get("payment_method") not in {"khata", "credit"} or not s_order.get("khata_ledger_id"):
-                not_yet_on_khata.append((s.reference, s_order, remaining, already_paid))
-                credit_due += remaining
 
         if not unpaid_lines or total_due <= 0:
             raise KhataError("No outstanding balance to record on Khata", 409)
@@ -1071,7 +1066,66 @@ def record_khata_order_payment(order_id):
         if ledger_exists and ledger_data.get("status") not in {None, "active"}:
             raise KhataError("Customer Khata ledger is not active", 409)
 
-        if not not_yet_on_khata:
+        ledger_txns = (
+            list(tx.get(col(KHATA_TRANSACTIONS).where(filter=FieldFilter("ledger_id", "==", ledger_ref.id))))
+            if ledger_exists
+            else []
+        )
+        covered_paise_by_order = {}
+        confirmed_amendment_ids = set()
+        for t_snap in ledger_txns:
+            t_data = t_snap.to_dict() or {}
+            if t_data.get("type") != "credit" or t_data.get("status") != "confirmed":
+                continue
+            allocs = t_data.get("order_allocations")
+            if isinstance(allocs, dict) and allocs:
+                for oid, alloc_amt in allocs.items():
+                    covered_paise_by_order[oid] = (
+                        covered_paise_by_order.get(oid, 0)
+                        + _money_paise(alloc_amt, allow_zero=True)
+                    )
+            else:
+                t_oid = t_data.get("order_id")
+                t_oids = t_data.get("order_ids")
+                if isinstance(t_oids, list) and len(t_oids) == 1:
+                    covered_paise_by_order[t_oids[0]] = (
+                        covered_paise_by_order.get(t_oids[0], 0)
+                        + _money_paise(t_data.get("amount", 0), allow_zero=True)
+                    )
+                elif t_oid and not t_oids:
+                    covered_paise_by_order[t_oid] = (
+                        covered_paise_by_order.get(t_oid, 0)
+                        + _money_paise(t_data.get("amount", 0), allow_zero=True)
+                    )
+            if t_data.get("amendment_id") and t_data.get("batch_id") == (batch_id or ref.id):
+                confirmed_amendment_ids.add(t_data.get("amendment_id"))
+
+        lines_needing_credit = []
+        lines_needing_field_repair = []
+        credit_due = 0
+        for t_ref, t_order, remaining, already_paid in unpaid_lines:
+            covered = covered_paise_by_order.get(t_ref.id, 0)
+            if (
+                covered < remaining
+                and t_order.get("last_amendment_id") in confirmed_amendment_ids
+                and t_order.get("payment_method") in {"khata", "credit"}
+                and t_order.get("khata_ledger_id") == ledger_ref.id
+            ):
+                covered = remaining
+            missing_paise = max(remaining - covered, 0)
+            has_valid_khata_fields = (
+                t_order.get("payment_method") in {"khata", "credit"}
+                and t_order.get("khata_ledger_id") == ledger_ref.id
+                and _money_paise(t_order.get("due_amount", 0), allow_zero=True) == remaining
+                and t_order.get("khata_credited_paise") == remaining
+            )
+            if missing_paise > 0:
+                lines_needing_credit.append((t_ref, t_order, remaining, already_paid, missing_paise))
+                credit_due += missing_paise
+            elif not has_valid_khata_fields:
+                lines_needing_field_repair.append((t_ref, t_order, remaining, already_paid))
+
+        if not lines_needing_credit and not lines_needing_field_repair:
             return None, {
                 "ok": True,
                 "already_on_khata": True,
@@ -1080,27 +1134,58 @@ def record_khata_order_payment(order_id):
                 "new_balance": float(ledger_data.get("balance") or 0),
             }
 
-        rev = int(order.get("pricing_revision") or 0)
-        txn_key = hashlib.sha256(f"{batch_id or ref.id}:{rev}".encode()).hexdigest()[:24]
-        txn_ref = doc(KHATA_TRANSACTIONS, f"order_khata_{txn_key}")
-        existing_txn = txn_ref.get(transaction=tx)
-        if existing_txn.exists:
-            existing = existing_txn.to_dict() or {}
+        timestamp = now_iso()
+        if not lines_needing_credit:
+            for t_ref, t_order, remaining, already_paid in lines_needing_field_repair:
+                tx.update(t_ref, legacy_patch(t_order, {
+                    "payment_method": "khata",
+                    "khata_ledger_id": ledger_ref.id,
+                    "khata_credited_paise": remaining,
+                    "due_amount": remaining / 100,
+                    "payment_status": "partially_paid" if already_paid > 0 else "pending",
+                    "updated_at": timestamp,
+                }))
             return None, {
                 "ok": True,
                 "already_on_khata": True,
+                "repaired_order_fields": True,
                 "ledger_id": ledger_ref.id,
-                "transaction_id": txn_ref.id,
-                "amount": existing.get("amount", credit_due / 100),
-                "new_balance": existing.get("new_balance", float(ledger_data.get("balance") or 0)),
+                "amount": total_due / 100,
+                "new_balance": float(ledger_data.get("balance") or 0),
             }
+
+        credit_sig = ",".join(
+            f"{t_ref.id}:{missing_paise}"
+            for t_ref, _, _, _, missing_paise in sorted(lines_needing_credit, key=lambda x: x[0].id)
+        )
+        txn_key = hashlib.sha256(f"{batch_id or ref.id}:{ledger_ref.id}:{credit_sig}".encode()).hexdigest()[:24]
+        base_txn_id = f"order_khata_{txn_key}"
+        voided_count = sum(
+            1
+            for t_snap in ledger_txns
+            if t_snap.id.startswith(base_txn_id)
+            and (t_snap.to_dict() or {}).get("status") == "voided"
+        )
+        txn_id = f"{base_txn_id}_r{voided_count}" if voided_count > 0 else base_txn_id
+        txn_ref = doc(KHATA_TRANSACTIONS, txn_id)
+        existing_txn = txn_ref.get(transaction=tx)
+        if existing_txn.exists:
+            existing = existing_txn.to_dict() or {}
+            if existing.get("status") == "confirmed":
+                return None, {
+                    "ok": True,
+                    "already_on_khata": True,
+                    "ledger_id": ledger_ref.id,
+                    "transaction_id": txn_ref.id,
+                    "amount": existing.get("amount", credit_due / 100),
+                    "new_balance": existing.get("new_balance", float(ledger_data.get("balance") or 0)),
+                }
 
         current_bal = _money_paise(ledger_data.get("balance", 0), allow_zero=True) if ledger_exists else 0
         new_bal = current_bal + credit_due
         if new_bal > _MAX_PAISE:
             raise KhataError("Khata balance exceeds supported limit", 409)
 
-        timestamp = now_iso()
         if not ledger_exists:
             tx.set(ledger_ref, {
                 "vendor_id": order["vendor_id"],
@@ -1121,8 +1206,11 @@ def record_khata_order_payment(order_id):
             "type": "credit",
             "amount": credit_due / 100,
             "order_id": ref.id,
-            "order_ids": [t_ref.id for t_ref, _, _, _ in not_yet_on_khata],
-            "order_allocations": {t_ref.id: remaining / 100 for t_ref, _, remaining, _ in not_yet_on_khata},
+            "order_ids": sorted(t_ref.id for t_ref, _, _, _, _ in lines_needing_credit),
+            "order_allocations": {
+                t_ref.id: missing_paise / 100
+                for t_ref, _, _, _, missing_paise in sorted(lines_needing_credit, key=lambda x: x[0].id)
+            },
             "order_reference": order_ref_text,
             "description": f"Order #{order_ref_text} recorded on Khata",
             "payment_method": "khata",
