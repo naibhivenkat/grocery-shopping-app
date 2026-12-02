@@ -17,6 +17,9 @@ def batch_id(key, owner='customer'):
 class CheckoutAbandonTests(unittest.TestCase):
     def setUp(self):
         fixture.OrdersTests.setUp(self)
+        from routes import vendors as vendor_routes
+        if 'vendors' not in self.app.blueprints:
+            self.app.register_blueprint(vendor_routes.vendors_bp)
         self.app.register_blueprint(abandon.checkout_abandon_bp)
         for name, value in (('doc', self.store.doc), ('col', self.store.col), ('db', lambda: self.store)):
             current = patch.object(abandon, name, value)
@@ -76,8 +79,10 @@ class CheckoutAbandonTests(unittest.TestCase):
 
     def test_two_keys_restore_same_product_and_ledger_once(self):
         fixture.OrdersTests.ledger(self, balance=100)
-        self.create(method='khata', quantity=2)
-        self.create('checkout-second', method='khata', quantity=3)
+        r1 = self.create(method='khata', quantity=2)
+        r2 = self.create('checkout-second', method='khata', quantity=3)
+        self.assertEqual(fixture.OrdersTests.post(self, f"/vendors/khata/order-requests/{r1.json['khata_request_id']}/decision", {'decision': 'accepted'}, user='vendor').status_code, 200)
+        self.assertEqual(fixture.OrdersTests.post(self, f"/vendors/khata/order-requests/{r2.json['khata_request_id']}/decision", {'decision': 'accepted'}, user='vendor').status_code, 200)
         self.assertEqual(self.store.data[(storage.KHATA_LEDGERS, 'legacy')]['balance'], 161.75)
         response = self.call(['checkout-first', 'checkout-second'])
         self.assertEqual(response.status_code, 200)
@@ -112,7 +117,9 @@ class CheckoutAbandonTests(unittest.TestCase):
 
     def test_dimension_mismatch_pending_khata_and_rollback_are_atomic(self):
         fixture.OrdersTests.ledger(self, balance=0)
-        identifier = self.create(method='khata').json['order_id']
+        r = self.create(method='khata')
+        self.assertEqual(fixture.OrdersTests.post(self, f"/vendors/khata/order-requests/{r.json['khata_request_id']}/decision", {'decision': 'accepted'}, user='vendor').status_code, 200)
+        identifier = r.json['order_id']
         self.store.data[(storage.SHOP_ITEMS, 'rice')].update({
             'selling_unit': 'kg', 'stock_unit': 'g', 'pricing_quantity': 1000})
         before = copy.deepcopy(self.store.data)

@@ -10,7 +10,7 @@ from unittest.mock import patch
 from flask import Flask
 import auth_utils
 import db as storage
-from routes import shops, khata
+from routes import shops, khata, vendors
 from test_khata import Store, Transaction
 
 
@@ -47,7 +47,7 @@ class OrdersTests(unittest.TestCase):
         self.app.register_blueprint(shops.shops_bp)
         patches = [patch.object(storage, "doc", self.store.doc),
                    patch.object(auth_utils, "decode_token", lambda token: {"sub": token, "role": "customer"})]
-        for module in (shops, khata):
+        for module in (shops, khata, vendors):
             patches.extend([patch.object(module, "doc", self.store.doc), patch.object(module, "col", self.store.col),
                             patch.object(module, "db", lambda: self.store),
                             patch.object(module.firestore, "transactional", self.store.transactional)])
@@ -153,6 +153,8 @@ class OrdersTests(unittest.TestCase):
         self.assertEqual(self.post("/orders", {"item_id": "rice", "quantity": 1}, user="other_vendor").status_code, 201)
 
     def test_khata_requires_active_vendor_opened_ledger(self):
+        if "vendors" not in self.app.blueprints:
+            self.app.register_blueprint(vendors.vendors_bp)
         self.assertEqual(self.order(method="khata").status_code, 422)
         self.ledger(status="settled")
         self.assertEqual(self.order(method="khata").status_code, 422)
@@ -160,6 +162,10 @@ class OrdersTests(unittest.TestCase):
         self.assertEqual(self.order(method="khata", partial_amount_paid=1).status_code, 422)
         response = self.order(method="khata", quantity=2)
         self.assertEqual(response.status_code, 201)
+        self.assertEqual(self.store.data[(storage.KHATA_LEDGERS, "legacy")]["balance"], 50)
+        self.assertEqual(self.values(storage.KHATA_TRANSACTIONS), [])
+        dec = self.post(f"/vendors/khata/order-requests/{response.json['khata_request_id']}/decision", {"decision": "accepted"}, user="vendor")
+        self.assertEqual(dec.status_code, 200, dec.json)
         self.assertEqual(self.store.data[(storage.KHATA_LEDGERS, "legacy")]["balance"], 74.7)
         transaction = self.values(storage.KHATA_TRANSACTIONS)[0]
         self.assertEqual(transaction["type"], "credit")
@@ -167,8 +173,11 @@ class OrdersTests(unittest.TestCase):
         self.assertEqual(transaction["order_id"], response.json["order_id"])
 
     def test_khata_cancel_reverses_full_amount_once_and_restores_stock(self):
+        if "vendors" not in self.app.blueprints:
+            self.app.register_blueprint(vendors.vendors_bp)
         self.ledger()
         response = self.order(method="khata", quantity=2)
+        self.assertEqual(self.post(f"/vendors/khata/order-requests/{response.json['khata_request_id']}/decision", {"decision": "accepted"}, user="vendor").status_code, 200)
         self.assertEqual(self.cancel(response).status_code, 200)
         self.assertEqual(self.cancel(response).status_code, 200)
         self.assertEqual(self.stock(), 10)
@@ -182,8 +191,11 @@ class OrdersTests(unittest.TestCase):
         self.assertEqual(order["due_amount"], 0)
 
     def test_khata_paid_debt_and_missing_ledger_require_reconciliation(self):
+        if "vendors" not in self.app.blueprints:
+            self.app.register_blueprint(vendors.vendors_bp)
         self.ledger(balance=0)
         response = self.order(method="khata")
+        self.assertEqual(self.post(f"/vendors/khata/order-requests/{response.json['khata_request_id']}/decision", {"decision": "accepted"}, user="vendor").status_code, 200)
         self.store.data[(storage.KHATA_LEDGERS, "legacy")]["balance"] = 0
         before = copy.deepcopy(self.store.data)
         self.assertEqual(self.cancel(response).status_code, 409)
@@ -209,6 +221,8 @@ class OrdersTests(unittest.TestCase):
         self.assertEqual(self.stock(), 9)
 
     def test_idempotent_order_retry_changes_neither_stock_nor_debt(self):
+        if "vendors" not in self.app.blueprints:
+            self.app.register_blueprint(vendors.vendors_bp)
         self.ledger()
         first = self.order(method="khata", idempotency_key="request-001")
         second = self.order(method="khata", idempotency_key="request-001")
@@ -217,6 +231,9 @@ class OrdersTests(unittest.TestCase):
         self.assertEqual(first.json, second.json)
         self.assertEqual(self.stock(), 9)
         self.assertEqual(len(self.values(storage.CUSTOMER_ORDERS)), 1)
+        self.assertEqual(len(self.values(storage.KHATA_TRANSACTIONS)), 0)
+        self.assertEqual(self.post(f"/vendors/khata/order-requests/{first.json['khata_request_id']}/decision", {"decision": "accepted"}, user="vendor").status_code, 200)
+        self.assertEqual(self.post(f"/vendors/khata/order-requests/{first.json['khata_request_id']}/decision", {"decision": "accepted"}, user="vendor").status_code, 200)
         self.assertEqual(len(self.values(storage.KHATA_TRANSACTIONS)), 1)
         self.assertEqual(self.order(method="khata", quantity=2, idempotency_key="request-001").status_code, 422)
         self.assertEqual(self.stock(), 9)

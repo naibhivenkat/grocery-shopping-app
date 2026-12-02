@@ -7,10 +7,10 @@ from flask import Blueprint, g, jsonify, request
 from google.cloud.firestore_v1.base_query import FieldFilter
 
 from auth_utils import require_role
-from db import CUSTOMER_ORDERS, SHOP_ITEMS, USERS, NOTIFICATIONS, KHATA_LEDGERS, KHATA_TRANSACTIONS, col, db, doc, now_iso, to_dict
-from routes.khata import KhataError, _MAX_PAISE, _khata_error, _parties_txn, _payload, _identifier, _text, _money_paise, lookup_ledger_txn
+from db import AUDIT_LOGS, CUSTOMER_ORDERS, SHOP_ITEMS, USERS, NOTIFICATIONS, KHATA_LEDGERS, KHATA_TRANSACTIONS, col, db, doc, now_iso, to_dict
+from routes.khata import KhataError, _MAX_PAISE, _khata_error, _name, _parties_txn, _payload, _identifier, _text, _money_paise, lookup_ledger_txn
 from notification_delivery import notification_data, deliver_push
-from routes.measurement import FIELDS as UNIT_FIELDS, metadata, explicit, acknowledge
+from routes.measurement import FIELDS as UNIT_FIELDS, metadata, explicit, acknowledge, quantity_label
 from routes.order_amendments import guard_order_mutation, cash_collection_plan
 from services.order_lifecycle import action_for, correction_patch, legacy_patch, normalize_financials, project, transition
 import subscription_service as subscriptions
@@ -196,6 +196,8 @@ def list_orders():
         order = d.to_dict() or {}
         if order.get("vendor_id") != g.user_id:
             continue
+        if order.get("khata_approval_status") in {"pending", "rejected"}:
+            continue
         result = to_dict(d)
         result.pop("lifecycle_receipts", None)
         result["lifecycle"] = project(order)
@@ -218,6 +220,8 @@ def list_orders():
 
 
 def _lifecycle_guards(tx, order):
+    if order.get("khata_approval_status") in {"pending", "rejected"}:
+        raise KhataError("Khata order request must be approved by the vendor first", 409)
     if order.get("refund_status") in {"processing", "retryable", "submitted", "requires_review", "completed"}:
         raise KhataError("Refund is in progress or already processed", 409)
     guard_order_mutation(tx, order, lookup=doc)
@@ -318,6 +322,8 @@ def update_order_status(order_id):
         order = snap.to_dict() or {}
         if order.get("vendor_id") != g.user_id:
             raise KhataError("Not your order", 403)
+        if order.get("khata_approval_status") in {"pending", "rejected"}:
+            raise KhataError("Khata order request must be approved by the vendor first", 409)
         if order.get("refund_status") in {"processing", "retryable", "submitted", "requires_review", "completed"}:
             raise KhataError("Refund is in progress or already processed", 409)
         guard_order_mutation(tx, order, lookup=doc)
@@ -404,6 +410,8 @@ def correct_order_status(order_id):
         order = snap.to_dict() or {}
         if order.get("vendor_id") != g.user_id:
             raise KhataError("Not your order", 403)
+        if order.get("khata_approval_status") in {"pending", "rejected"}:
+            raise KhataError("Khata order request must be approved by the vendor first", 409)
         if order.get("refund_status") in {"processing", "retryable", "submitted", "requires_review", "completed"}:
             raise KhataError("Refund is in progress or already processed", 409)
         guard_order_mutation(tx, order, lookup=doc)
@@ -487,6 +495,8 @@ def confirm_cash_payment(order_id):
             raise KhataError("Order not found", 404)
         if order.get("vendor_id") != g.user_id:
             raise KhataError("Not your order", 403)
+        if order.get("khata_approval_status") in {"pending", "rejected"}:
+            raise KhataError("Khata order request must be approved by the vendor first", 409)
         guard_order_mutation(tx, order, lookup=doc)
         is_post_amendment_online_balance = (
             order.get("payment_method") in {"razorpay", "upi"}
@@ -1036,6 +1046,8 @@ def record_khata_order_payment(order_id):
             raise KhataError("Order not found", 404)
         if order.get("vendor_id") != g.user_id:
             raise KhataError("Not your order", 403)
+        if order.get("khata_approval_status") in {"pending", "rejected"}:
+            raise KhataError("Khata order request must be approved by the vendor first", 409)
         guard_order_mutation(tx, order, lookup=doc)
         if order.get("status") in {"cancelled", "rejected"} or order.get("refund_status"):
             raise KhataError("Order is no longer eligible for Khata recording", 409)
@@ -1185,6 +1197,10 @@ def record_khata_order_payment(order_id):
         new_bal = current_bal + credit_due
         if new_bal > _MAX_PAISE:
             raise KhataError("Khata balance exceeds supported limit", 409)
+        if ledger_exists and ledger_data.get("credit_limit") is not None:
+            limit_paise = _money_paise(ledger_data["credit_limit"], allow_zero=True)
+            if new_bal > limit_paise:
+                raise KhataError("Khata balance exceeds customer credit limit", 409)
 
         if not ledger_exists:
             tx.set(ledger_ref, {
@@ -1250,6 +1266,210 @@ def record_khata_order_payment(order_id):
         }
 
     event, body = record(db().transaction())
+    if event:
+        deliver_push(event, lookup=doc)
+    return jsonify(body)
+
+
+@vendors_bp.get("/vendors/khata/order-requests")
+@require_role("vendor")
+def list_khata_order_requests():
+    status_filter = request.args.get("status")
+    items = []
+    for d in col("khata_order_requests").where(filter=FieldFilter("vendor_id", "==", g.user_id)).stream():
+        item = to_dict(d)
+        if status_filter and item.get("status") != status_filter:
+            continue
+        items.append(item)
+    items.sort(key=lambda item: item.get("created_at") or "", reverse=True)
+    return jsonify(items)
+
+
+@vendors_bp.post("/vendors/khata/order-requests/<request_id>/decision")
+@require_role("vendor")
+def decide_khata_order_request(request_id):
+    clean_req_id = _identifier(request_id, "request_id")
+    payload = _payload()
+    decision = payload.get("decision")
+    if decision not in {"accepted", "rejected"}:
+        raise KhataError("decision must be 'accepted' or 'rejected'")
+    reason = _text(payload.get("reason"), "reason", 500)
+    req_ref = doc("khata_order_requests", clean_req_id)
+    notif_ref = col(NOTIFICATIONS).document()
+    audit_ref = col(AUDIT_LOGS).document()
+
+    @firestore.transactional
+    def decide(tx):
+        req_snap = req_ref.get(transaction=tx)
+        if not req_snap.exists:
+            raise KhataError("Khata order request not found", 404)
+        req_data = req_snap.to_dict() or {}
+        if req_data.get("vendor_id") != g.user_id:
+            raise KhataError("Not your Khata order request", 403)
+        current_status = req_data.get("status")
+        if current_status == decision:
+            return {**req_data, "uid": clean_req_id}, None
+        if current_status != "pending":
+            raise KhataError(f"Khata order request already {current_status}", 409)
+
+        order_ids = list(req_data.get("order_ids") or [])
+        if not order_ids:
+            raise KhataError("Khata order request has no orders; reconciliation required", 409)
+        order_refs = [doc(CUSTOMER_ORDERS, oid) for oid in order_ids]
+        order_snaps = [o_ref.get(transaction=tx) for o_ref in order_refs]
+        orders = []
+        for o_ref, o_snap in zip(order_refs, order_snaps):
+            if not o_snap.exists:
+                raise KhataError("Referenced order not found", 404)
+            o_data = o_snap.to_dict() or {}
+            if o_data.get("vendor_id") != g.user_id:
+                raise KhataError("Not your order", 403)
+            if o_data.get("khata_approval_status") != "pending":
+                raise KhataError("Order is no longer pending Khata approval", 409)
+            orders.append((o_ref, o_data))
+
+        timestamp = now_iso()
+        if decision == "rejected":
+            item_snaps = {
+                o_data["item_id"]: doc(SHOP_ITEMS, o_data["item_id"]).get(transaction=tx)
+                for _, o_data in orders
+                if o_data.get("item_id")
+            }
+            for o_ref, o_data in orders:
+                tx.update(o_ref, legacy_patch(o_data, {
+                    "khata_approval_status": "rejected",
+                    "status": "rejected",
+                    "due_amount": 0.0,
+                    "rejected_at": timestamp,
+                    "rejection_reason": reason,
+                    "updated_at": timestamp,
+                }))
+                item_id = o_data.get("item_id")
+                item_snap = item_snaps.get(item_id)
+                if item_snap and item_snap.exists:
+                    item_data = item_snap.to_dict() or {}
+                    if item_data.get("stock_quantity") is not None:
+                        restored = int(item_data["stock_quantity"]) + int(o_data.get("quantity") or 0)
+                        tx.update(item_snap.reference, {
+                            "stock_quantity": restored,
+                            "is_available": restored > 0 and item_data.get("disabled_by_admin") is not True,
+                            "updated_at": timestamp,
+                        })
+            changes = {
+                "status": "rejected",
+                "decision_reason": reason,
+                "reviewed_by": g.user_id,
+                "reviewed_at": timestamp,
+                "updated_at": timestamp,
+            }
+            tx.update(req_ref, changes)
+            event = notification_data(
+                req_data["customer_id"],
+                "khata_order_rejected",
+                "Khata order declined",
+                f"Your Khata order request #{req_data.get('order_reference') or clean_req_id} was declined.",
+                order_ids[0],
+            )
+            tx.set(notif_ref, event)
+            return {**req_data, **changes, "uid": clean_req_id}, event
+
+        vendor_id = req_data["vendor_id"]
+        customer_id = req_data["customer_id"]
+        v_party, c_party = _parties_txn(tx, vendor_id, customer_id, allow_same_party=True)
+        ledger_ref, ledger_data, ledger_exists = lookup_ledger_txn(tx, vendor_id, customer_id)
+        if ledger_exists and ledger_data.get("status") not in {None, "active", "settled"}:
+            raise KhataError("Customer Khata ledger is not active", 409)
+        debt = sum(_money_paise(o_data.get("total_price"), allow_zero=True) for _, o_data in orders)
+        current_bal = _money_paise(ledger_data.get("balance", 0), allow_zero=True) if ledger_exists else 0
+        new_bal = current_bal + debt
+        if new_bal > _MAX_PAISE:
+            raise KhataError("Khata balance exceeds supported limit", 409)
+        if ledger_exists and ledger_data.get("credit_limit") is not None:
+            limit_paise = _money_paise(ledger_data["credit_limit"], allow_zero=True)
+            if new_bal > limit_paise:
+                raise KhataError(
+                    "Khata balance exceeds customer credit limit; customer must request a limit increase",
+                    409,
+                )
+
+        if not ledger_exists:
+            tx.set(ledger_ref, {
+                "vendor_id": vendor_id,
+                "vendor_name": _name(v_party, vendor=True),
+                "customer_id": customer_id,
+                "customer_name": _name(c_party),
+                "balance": new_bal / 100,
+                "status": "active",
+                "created_at": timestamp,
+                "updated_at": timestamp,
+            })
+        else:
+            tx.update(ledger_ref, {"balance": new_bal / 100, "status": "active", "updated_at": timestamp})
+
+        batch_id = req_data.get("batch_id") or clean_req_id
+        for o_ref, o_data in orders:
+            line_paise = _money_paise(o_data.get("total_price"), allow_zero=True)
+            lifecycle_state, next_status = transition(project(o_data), "accept")
+            tx.update(o_ref, legacy_patch(o_data, {
+                "khata_approval_status": "accepted",
+                "status": next_status,
+                "lifecycle": lifecycle_state,
+                "khata_ledger_id": ledger_ref.id,
+                "khata_credited_paise": line_paise,
+                "approved_at": timestamp,
+                "approved_by": g.user_id,
+                "updated_at": timestamp,
+            }))
+            if line_paise > 0:
+                tx.create(doc(KHATA_TRANSACTIONS, f"order_{o_ref.id}"), {
+                    "ledger_id": ledger_ref.id,
+                    "vendor_id": vendor_id,
+                    "customer_id": customer_id,
+                    "type": "credit",
+                    "amount": line_paise / 100,
+                    "order_id": o_ref.id,
+                    "order_reference": o_data.get("order_reference") or req_data.get("order_reference") or batch_id,
+                    "batch_id": batch_id,
+                    "item_name": o_data.get("item_name") or "Product",
+                    "quantity_label": quantity_label(o_data.get("quantity", 1), o_data),
+                    "description": f"{o_data.get('item_name') or 'Product'} · {quantity_label(o_data.get('quantity', 1), o_data)}",
+                    "status": "confirmed",
+                    "recorded_by": g.user_id,
+                    "created_at": timestamp,
+                })
+
+        changes = {
+            "status": "accepted",
+            "ledger_id": ledger_ref.id,
+            "approved_amount": debt / 100,
+            "decision_reason": reason,
+            "reviewed_by": g.user_id,
+            "reviewed_at": timestamp,
+            "updated_at": timestamp,
+        }
+        tx.update(req_ref, changes)
+        tx.set(audit_ref, {
+            "action": "khata_order_request_accepted",
+            "request_id": clean_req_id,
+            "ledger_id": ledger_ref.id,
+            "vendor_id": vendor_id,
+            "customer_id": customer_id,
+            "order_ids": order_ids,
+            "amount": debt / 100,
+            "reviewed_by": g.user_id,
+            "created_at": timestamp,
+        })
+        event = notification_data(
+            customer_id,
+            "khata_order_accepted",
+            "Khata order accepted",
+            f"Your Khata order #{req_data.get('order_reference') or clean_req_id} for INR {debt / 100:.2f} was accepted.",
+            order_ids[0],
+        )
+        tx.set(notif_ref, event)
+        return {**req_data, **changes, "uid": clean_req_id}, event
+
+    body, event = decide(db().transaction())
     if event:
         deliver_push(event, lookup=doc)
     return jsonify(body)

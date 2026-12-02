@@ -280,13 +280,21 @@ class RequestedWorkflowsTests(unittest.TestCase):
         self.assertTrue(receipt_no.startswith("REC-"))
 
     def test_khata_order_auto_ledger_and_cash_reconciliation(self):
-        # Order with khata payment auto initializes ledger if requested and records credit transaction
+        # Order with khata payment creates pending Khata order request until vendor accepts
         resp = self.call("/orders/batch", {"payment_method": "khata", "auto_open_ledger": True, "items": [{"item_id": "item", "quantity": 1}]}, user="other_customer")
         self.assertEqual(resp.status_code, 201)
         order_id = resp.json["order_id"]
+        req_id = resp.json["khata_request_id"]
+        order = self.store.data[(storage.CUSTOMER_ORDERS, order_id)]
+        self.assertIsNone(order.get("khata_ledger_id"))
+        self.assertEqual(order.get("khata_approval_status"), "pending")
+        self.assertEqual(order.get("payment_method"), "khata")
+
+        accept_resp = self.call(f"/vendors/khata/order-requests/{req_id}/decision", {"decision": "accepted"}, user="vendor")
+        self.assertEqual(accept_resp.status_code, 200, accept_resp.json)
         order = self.store.data[(storage.CUSTOMER_ORDERS, order_id)]
         self.assertIsNotNone(order.get("khata_ledger_id"))
-        self.assertEqual(order.get("payment_method"), "khata")
+        self.assertEqual(order.get("khata_approval_status"), "accepted")
 
         # Confirming cash payment updates khata balance and records debit receipt
         confirm_resp = self.call(f"/vendors/orders/{order_id}/payment/confirm", user="vendor")

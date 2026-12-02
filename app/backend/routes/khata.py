@@ -9,7 +9,7 @@ from flask import Blueprint, g, jsonify, request
 from google.cloud.firestore_v1.base_query import FieldFilter
 
 from auth_utils import require_role
-from db import KHATA_LEDGERS, KHATA_TRANSACTIONS, NOTIFICATIONS, USERS, col, db, doc, now_iso, to_dict
+from db import AUDIT_LOGS, KHATA_LEDGERS, KHATA_TRANSACTIONS, NOTIFICATIONS, USERS, col, db, doc, now_iso, to_dict
 from notification_delivery import notification_data, deliver_push
 
 khata_bp = Blueprint("khata_v2", __name__)
@@ -161,6 +161,8 @@ def create_ledger():
     payload = _payload()
     customer_id = _identifier(payload.get("customer_id"), "customer_id")
     _text(payload.get("customer_name"), "customer_name", 200)
+    raw_limit = payload.get("credit_limit")
+    limit_paise = _money_paise(raw_limit) if raw_limit is not None else None
 
     @firestore.transactional
     def _create(transaction):
@@ -175,6 +177,8 @@ def create_ledger():
         data = {"vendor_id": g.user_id, "vendor_name": _name(vendor, vendor=True),
                 "customer_id": customer_id, "customer_name": _name(customer),
                 "balance": 0.0, "status": "active", "created_at": timestamp, "updated_at": timestamp}
+        if limit_paise is not None:
+            data["credit_limit"] = limit_paise / 100
         transaction.set(ref, data)
         return {**data, "uid": ref.id}, 201
 
@@ -347,6 +351,10 @@ def record_transaction():
             raise KhataError("Payment exceeds outstanding balance")
         if updated > _MAX_PAISE:
             raise KhataError("Outstanding balance exceeds supported limit")
+        if txn_type == "credit" and ledger.get("credit_limit") is not None:
+            limit_paise = _money_paise(ledger["credit_limit"], allow_zero=True)
+            if updated > limit_paise:
+                raise KhataError("Khata balance exceeds customer credit limit", 409)
         timestamp = now_iso()
         data["created_at"] = timestamp
         data["status"] = "confirmed" if is_vendor else "pending"
@@ -495,3 +503,246 @@ def get_khata_receipt(receipt_id):
     res = to_dict(snap)
     res["id"] = snap.id
     return jsonify(res)
+
+
+@khata_bp.put("/khata/ledgers/<ledger_id>/limit")
+@require_role("vendor")
+def set_ledger_limit(ledger_id):
+    clean_id = _identifier(ledger_id, "ledger_id")
+    payload = _payload()
+    raw_limit = payload.get("credit_limit")
+    limit_paise = _money_paise(raw_limit, allow_zero=True) if raw_limit is not None else None
+    ledger_ref = doc(KHATA_LEDGERS, clean_id)
+
+    @firestore.transactional
+    def _update(transaction):
+        snap = ledger_ref.get(transaction=transaction)
+        if not snap.exists:
+            raise KhataError("Ledger not found", 404)
+        ledger = snap.to_dict() or {}
+        if ledger.get("vendor_id") != g.user_id:
+            raise KhataError("Only the ledger vendor can configure credit limit", 403)
+        balance = _money_paise(ledger.get("balance", 0), allow_zero=True)
+        if limit_paise is not None and limit_paise < balance:
+            raise KhataError("Credit limit cannot be less than current outstanding balance", 409)
+        timestamp = now_iso()
+        next_limit = (limit_paise / 100) if limit_paise is not None else None
+        transaction.set(ledger_ref, {"credit_limit": next_limit, "updated_at": timestamp}, merge=True)
+        return {**ledger, "uid": clean_id, "credit_limit": next_limit, "updated_at": timestamp}
+
+    return jsonify(_update(db().transaction()))
+
+
+@khata_bp.post("/khata/ledgers/<ledger_id>/limit-requests")
+@require_role("customer", "vendor", "service")
+def request_khata_limit_increase(ledger_id):
+    clean_id = _identifier(ledger_id, "ledger_id")
+    payload = _payload()
+    additional_paise = _money_paise(payload.get("requested_additional_amount"))
+    reason = _text(payload.get("reason"), "reason", 500)
+    raw_key = request.headers.get("Idempotency-Key") or payload.get("idempotency_key")
+    if raw_key is not None:
+        if not isinstance(raw_key, str) or not raw_key.strip() or len(raw_key) > 200:
+            raise KhataError("Invalid idempotency key")
+        digest = hashlib.sha256(f"{clean_id}:{g.user_id}:{raw_key.strip()}".encode()).hexdigest()[:32]
+        req_ref = doc("khata_limit_requests", f"limreq_{digest}")
+    else:
+        req_ref = col("khata_limit_requests").document()
+    ledger_ref = doc(KHATA_LEDGERS, clean_id)
+    notif_ref = col(NOTIFICATIONS).document()
+
+    @firestore.transactional
+    def _create_req(transaction):
+        snap = ledger_ref.get(transaction=transaction)
+        if not snap.exists:
+            raise KhataError("Ledger not found", 404)
+        ledger = snap.to_dict() or {}
+        if ledger.get("customer_id") != g.user_id:
+            raise KhataError("Only the ledger customer can request additional Khata limit", 403)
+        if ledger.get("status") != "active":
+            raise KhataError("This ledger is not active", 409)
+        if ledger.get("credit_limit") is None:
+            raise KhataError("This ledger has no credit limit configured", 409)
+        _parties_txn(transaction, ledger.get("vendor_id"), ledger.get("customer_id"))
+        current_limit_paise = _money_paise(ledger["credit_limit"], allow_zero=True)
+        proposed_limit_paise = current_limit_paise + additional_paise
+        if proposed_limit_paise > _MAX_PAISE:
+            raise KhataError("Requested Khata limit exceeds supported limit", 422)
+        prev = req_ref.get(transaction=transaction)
+        if prev.exists:
+            existing = prev.to_dict() or {}
+            if (
+                existing.get("ledger_id") != clean_id
+                or existing.get("customer_id") != g.user_id
+                or _money_paise(existing.get("requested_additional_amount"), allow_zero=False) != additional_paise
+                or (existing.get("reason") or "") != reason
+            ):
+                raise KhataError("Idempotency key already used for a different limit request", 409)
+            return {**existing, "uid": req_ref.id}, 200, None
+        timestamp = now_iso()
+        data = {
+            "request_id": req_ref.id,
+            "ledger_id": clean_id,
+            "vendor_id": ledger.get("vendor_id"),
+            "customer_id": g.user_id,
+            "customer_name": ledger.get("customer_name"),
+            "current_limit": current_limit_paise / 100,
+            "requested_additional_amount": additional_paise / 100,
+            "proposed_limit": proposed_limit_paise / 100,
+            "reason": reason,
+            "status": "pending",
+            "created_at": timestamp,
+            "updated_at": timestamp,
+        }
+        transaction.set(req_ref, data)
+        event = notification_data(
+            ledger["vendor_id"],
+            "khata_limit_request",
+            "Khata limit increase requested",
+            f"{ledger.get('customer_name') or 'Customer'} requested INR {additional_paise / 100:.2f} additional Khata limit.",
+            req_ref.id,
+        )
+        transaction.set(notif_ref, event)
+        return {**data, "uid": req_ref.id}, 201, event
+
+    body, status, event = _create_req(db().transaction())
+    if event:
+        deliver_push(event, lookup=doc)
+    return jsonify(body), status
+
+
+@khata_bp.get("/khata/ledgers/<ledger_id>/limit-requests")
+@require_role("vendor", "customer", "service")
+def list_ledger_limit_requests(ledger_id):
+    _owned_ledger(ledger_id)
+    items = [
+        to_dict(d)
+        for d in col("khata_limit_requests").where(filter=FieldFilter("ledger_id", "==", ledger_id)).stream()
+    ]
+    items.sort(key=lambda item: item.get("created_at") or "", reverse=True)
+    return jsonify(items)
+
+
+@khata_bp.get("/vendors/khata/limit-requests")
+@require_role("vendor")
+def list_vendor_limit_requests():
+    status_filter = request.args.get("status")
+    items = []
+    for d in col("khata_limit_requests").where(filter=FieldFilter("vendor_id", "==", g.user_id)).stream():
+        item = to_dict(d)
+        if status_filter and item.get("status") != status_filter:
+            continue
+        items.append(item)
+    items.sort(key=lambda item: item.get("created_at") or "", reverse=True)
+    return jsonify(items)
+
+
+@khata_bp.post("/vendors/khata/limit-requests/<request_id>/decision")
+@require_role("vendor")
+def decide_khata_limit_request(request_id):
+    clean_req_id = _identifier(request_id, "request_id")
+    payload = _payload()
+    decision = payload.get("decision")
+    if decision not in {"accepted", "rejected"}:
+        raise KhataError("decision must be 'accepted' or 'rejected'")
+    reason = _text(payload.get("reason"), "reason", 500)
+    has_approved_override = "approved_additional_amount" in payload and payload.get("approved_additional_amount") is not None
+    approved_override_paise = _money_paise(payload.get("approved_additional_amount")) if has_approved_override else None
+    req_ref = doc("khata_limit_requests", clean_req_id)
+    notif_ref = col(NOTIFICATIONS).document()
+    audit_ref = col(AUDIT_LOGS).document()
+
+    @firestore.transactional
+    def _decide(transaction):
+        req_snap = req_ref.get(transaction=transaction)
+        if not req_snap.exists:
+            raise KhataError("Khata limit request not found", 404)
+        req_data = req_snap.to_dict() or {}
+        if req_data.get("vendor_id") != g.user_id:
+            raise KhataError("Not your Khata limit request", 403)
+        ledger_ref = doc(KHATA_LEDGERS, req_data["ledger_id"])
+        ledger_snap = ledger_ref.get(transaction=transaction)
+        if not ledger_snap.exists:
+            raise KhataError("Ledger not found", 404)
+        ledger = ledger_snap.to_dict() or {}
+        if ledger.get("vendor_id") != g.user_id:
+            raise KhataError("Not your ledger", 403)
+        current_status = req_data.get("status")
+        if current_status == decision:
+            if (
+                decision == "accepted"
+                and approved_override_paise is not None
+                and _money_paise(req_data.get("approved_additional_amount", 0), allow_zero=True) != approved_override_paise
+            ):
+                raise KhataError("Khata limit request already accepted with a different amount", 409)
+            return {**req_data, "uid": clean_req_id}, 200, None
+        if current_status != "pending":
+            raise KhataError(f"Khata limit request already {current_status}", 409)
+
+        timestamp = now_iso()
+        if decision == "rejected":
+            changes = {
+                "status": "rejected",
+                "approved_additional_amount": 0.0,
+                "decision_reason": reason,
+                "reviewed_by": g.user_id,
+                "reviewed_at": timestamp,
+                "updated_at": timestamp,
+            }
+            transaction.update(req_ref, changes)
+            event = notification_data(
+                req_data["customer_id"],
+                "khata_limit_rejected",
+                "Khata limit request declined",
+                "Your request for additional Khata limit was declined.",
+                clean_req_id,
+            )
+            transaction.set(notif_ref, event)
+            return {**req_data, **changes, "uid": clean_req_id}, 200, event
+
+        requested_paise = _money_paise(req_data.get("requested_additional_amount"))
+        approved_paise = approved_override_paise if approved_override_paise is not None else requested_paise
+        if approved_paise > requested_paise:
+            raise KhataError("Approved amount cannot exceed requested additional amount")
+        current_limit_paise = _money_paise(ledger.get("credit_limit", 0), allow_zero=True)
+        new_limit_paise = current_limit_paise + approved_paise
+        if new_limit_paise > _MAX_PAISE:
+            raise KhataError("Approved Khata limit exceeds supported limit", 409)
+        transaction.set(ledger_ref, {"credit_limit": new_limit_paise / 100, "updated_at": timestamp}, merge=True)
+        changes = {
+            "status": "accepted",
+            "approved_additional_amount": approved_paise / 100,
+            "previous_limit": current_limit_paise / 100,
+            "new_limit": new_limit_paise / 100,
+            "decision_reason": reason,
+            "reviewed_by": g.user_id,
+            "reviewed_at": timestamp,
+            "updated_at": timestamp,
+        }
+        transaction.update(req_ref, changes)
+        transaction.set(audit_ref, {
+            "action": "khata_limit_request_accepted",
+            "request_id": clean_req_id,
+            "ledger_id": req_data["ledger_id"],
+            "vendor_id": g.user_id,
+            "customer_id": req_data["customer_id"],
+            "previous_limit": current_limit_paise / 100,
+            "approved_additional_amount": approved_paise / 100,
+            "new_limit": new_limit_paise / 100,
+            "reviewed_by": g.user_id,
+            "created_at": timestamp,
+        })
+        event = notification_data(
+            req_data["customer_id"],
+            "khata_limit_accepted",
+            "Khata limit increased",
+            f"Your Khata limit was increased by INR {approved_paise / 100:.2f}.",
+            clean_req_id,
+        )
+        transaction.set(notif_ref, event)
+        return {**req_data, **changes, "uid": clean_req_id}, 200, event
+
+    body, status, event = _decide(db().transaction())
+    if event:
+        deliver_push(event, lookup=doc)
+    return jsonify(body), status

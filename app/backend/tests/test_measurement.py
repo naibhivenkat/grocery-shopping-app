@@ -71,10 +71,16 @@ class MeasurementOrderTests(unittest.TestCase):
         self.assertEqual(self.stock(), 20000)
 
     def test_khata_records_purchased_item_quantity_and_date(self):
+        from routes import vendors as vendor_routes
+        if 'vendors' not in self.app.blueprints:
+            self.app.register_blueprint(vendor_routes.vendors_bp)
         self.measured()
         self.ledger()
         response = self.order(method='khata', quantity=250, quantity_unit='g')
         self.assertEqual(response.status_code, 201)
+        self.assertEqual(self.values(storage.KHATA_TRANSACTIONS), [])
+        dec = self.post(f"/vendors/khata/order-requests/{response.json['khata_request_id']}/decision", {'decision': 'accepted'}, user='vendor')
+        self.assertEqual(dec.status_code, 200, dec.json)
         entry = self.values(storage.KHATA_TRANSACTIONS)[0]
         self.assertEqual(entry['item_name'], 'Rice')
         self.assertEqual(entry['quantity_label'], '0.25 kg')

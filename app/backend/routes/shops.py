@@ -311,31 +311,19 @@ def _create_orders(payload, lines):
         batch_hash = hashlib.sha256(f"{batch_ref.id}:{g.user_id}".encode()).hexdigest()[:4].upper()
         batch_order_reference = f"{shop_code}-{date_str}-{batch_hash}"
         ledger_ref = ledger = None
-        new_ledger_data = None
-        reactivate_ledger = False
+        ledger_exists = False
+        auto_init = False
         if method in {"khata", "credit"}:
-            ledger_ref, ledger, exists = lookup_ledger_txn(tx, vendor_id, g.user_id)
+            ledger_ref, ledger, ledger_exists = lookup_ledger_txn(tx, vendor_id, g.user_id)
             auto_init = bool(payload.get("auto_open_ledger") or payload.get("auto_initialize"))
-            if not exists:
+            if not ledger_exists:
                 if auto_init:
-                    timestamp = now_iso()
-                    v_party, c_party = _parties_txn(tx, vendor_id, g.user_id)
-                    new_ledger_data = {
-                        "vendor_id": vendor_id,
-                        "vendor_name": _name(v_party, vendor=True),
-                        "customer_id": g.user_id,
-                        "customer_name": _name(c_party),
-                        "balance": 0.0,
-                        "status": "active",
-                        "created_at": timestamp,
-                        "updated_at": timestamp,
-                    }
-                    ledger = new_ledger_data
+                    _parties_txn(tx, vendor_id, g.user_id)
+                    ledger = {"balance": 0.0, "status": "active"}
                 else:
                     raise ValueError("Ask the shop owner to open an active Khata ledger first")
             elif ledger.get("status") == "settled":
                 if auto_init:
-                    reactivate_ledger = True
                     ledger = {**ledger, "status": "active"}
                 else:
                     raise ValueError("Ask the shop owner to open an active Khata ledger first")
@@ -382,7 +370,8 @@ def _create_orders(payload, lines):
                 "vendor_shop_description": (vendor.to_dict() or {}).get("shop_address") or item.get("vendor_shop_description"),
                 **({**units, "item_selling_price": price / 100} if explicit(item) else {}),
                 "batch_id": batch_ref.id, "customer_name": customer_name,
-                "khata_ledger_id": ledger_ref.id if ledger_ref else None,
+                "khata_ledger_id": None,
+                **({"khata_approval_status": "pending", "khata_request_id": batch_ref.id} if method in {"khata", "credit"} else {}),
                 "created_at": now_iso(), "updated_at": now_iso(),
             }))
         promotion_snapshots = list(tx.get(col("promotions").where(filter=FieldFilter("vendor_id", "==", vendor_id))))
@@ -402,36 +391,22 @@ def _create_orders(payload, lines):
                 data.update({"payment_status": "paid", "due_amount": 0})
         if subtotal > 1_000_000_000:
             raise ValueError("Order total exceeds the supported limit")
-        new_balance = None
         if ledger_ref:
             new_balance = _money_paise(ledger.get("balance", 0), allow_zero=True) + debt
             if new_balance > 1_000_000_000:
                 raise ValueError("Khata balance exceeds the supported limit")
+            if ledger_exists and ledger.get("credit_limit") is not None:
+                limit_paise = _money_paise(ledger["credit_limit"], allow_zero=True)
+                if new_balance > limit_paise:
+                    raise KhataError("Order exceeds available Khata limit; request a limit increase first", 409)
         # All related documents were read before the first transaction write.
-        if new_ledger_data:
-            new_ledger_data["balance"] = new_balance / 100
-            tx.set(ledger_ref, new_ledger_data)
-        elif reactivate_ledger:
-            tx.set(ledger_ref, {"status": "active", "balance": new_balance / 100, "updated_at": now_iso()}, merge=True)
+        timestamp = now_iso()
         for ref, item_ref, stock, quantity, data in documents:
             data["lifecycle"] = native_lifecycle()
             tx.create(ref, data)
             if stock is not None:
                 remaining = int(stock) - quantity
-                tx.update(item_ref, {"stock_quantity": remaining, "is_available": remaining > 0, "updated_at": now_iso()})
-            if ledger_ref and data["total_paise"] > 0:
-                tx.create(doc(KHATA_TRANSACTIONS, f"order_{ref.id}"), {
-                    "ledger_id": ledger_ref.id, "vendor_id": vendor_id,
-                    "customer_id": g.user_id, "type": "credit", "amount": data["total_price"],
-                    "order_id": ref.id, "order_reference": data.get("order_reference") or batch_order_reference, "batch_id": batch_ref.id,
-                    "item_name": data.get("item_name") or "Product",
-                    "quantity_label": quantity_label(data["quantity"], data),
-                    "description": f"{data.get('item_name') or 'Product'} · {quantity_label(data['quantity'], data)}",
-                    "status": "confirmed",
-                    "created_at": now_iso(),
-                })
-        if ledger_ref and not new_ledger_data and not reactivate_ledger:
-            tx.update(ledger_ref, {"balance": new_balance / 100, "updated_at": now_iso()})
+                tx.update(item_ref, {"stock_quantity": remaining, "is_available": remaining > 0, "updated_at": timestamp})
         response = {"batch_id": batch_ref.id, "order_ids": [r.id for r in order_refs],
                     "order_id": order_refs[-1].id, "uid": order_refs[-1].id,
                     "order_reference": batch_order_reference,
@@ -439,10 +414,37 @@ def _create_orders(payload, lines):
                     "subtotal": subtotal / 100, "discount_amount": promotion["amount_paise"] / 100,
                     "promotion_id": promotion["promotion_id"], "promotion_revision": promotion["promotion_revision"],
                     "payment_exempt": debt == 0}
+        if method in {"khata", "credit"}:
+            response["khata_approval_status"] = "pending"
+            response["khata_request_id"] = batch_ref.id
+            tx.create(doc("khata_order_requests", batch_ref.id), {
+                "request_id": batch_ref.id,
+                "batch_id": batch_ref.id,
+                "order_ids": [r.id for r in order_refs],
+                "order_reference": batch_order_reference,
+                "vendor_id": vendor_id,
+                "customer_id": g.user_id,
+                "customer_name": customer_name,
+                "amount": debt / 100,
+                "amount_paise": debt,
+                "auto_open_ledger": auto_init,
+                "status": "pending",
+                "created_at": timestamp,
+                "updated_at": timestamp,
+            })
         tx.create(batch_ref, {"customer_id": g.user_id, "fingerprint": fingerprint,
-                              "response": response, "promotion_rules": promotion["promotion_rules"], "created_at": now_iso()})
-        event = notification_data(vendor_id, "new_order", "New order",
-            f"{customer_name or 'A customer'} placed order #{batch_order_reference} for INR {debt / 100:.2f}.", response["order_id"])
+                              "response": response, "promotion_rules": promotion["promotion_rules"], "created_at": timestamp})
+        event = notification_data(
+            vendor_id,
+            "khata_order_request" if method in {"khata", "credit"} else "new_order",
+            "New Khata order request" if method in {"khata", "credit"} else "New order",
+            (
+                f"{customer_name or 'A customer'} requested Khata order #{batch_order_reference} for INR {debt / 100:.2f}."
+                if method in {"khata", "credit"}
+                else f"{customer_name or 'A customer'} placed order #{batch_order_reference} for INR {debt / 100:.2f}."
+            ),
+            response["order_id"],
+        )
         tx.set(col(NOTIFICATIONS).document(), event)
         return response, event
     try:
@@ -512,6 +514,8 @@ def cancel_order_atomic(order_id, actor_id, vendor=False, reason=None):
             from db import KHATA_LEDGERS
             ledger_ref = doc(KHATA_LEDGERS, order["khata_ledger_id"])
             ledger = ledger_ref.get(transaction=tx)
+        khata_req_ref = doc("khata_order_requests", order["khata_request_id"]) if order.get("khata_request_id") else None
+        khata_req_snap = khata_req_ref.get(transaction=tx) if khata_req_ref else None
         item_data = item.to_dict() or {}
         restored_stock = None
         if item.exists:
@@ -530,9 +534,13 @@ def cancel_order_atomic(order_id, actor_id, vendor=False, reason=None):
             if balance < amount:
                 raise ValueError("Khata payments require shop owner reconciliation before cancellation")
         patch_data = {"status": "cancelled", "due_amount": 0.0, "updated_at": now_iso()}
+        if order.get("khata_approval_status") == "pending":
+            patch_data["khata_approval_status"] = "cancelled"
         if reason:
             patch_data["cancellation_reason"] = reason
         tx.update(ref, legacy_patch(order, patch_data))
+        if khata_req_snap and khata_req_snap.exists and (khata_req_snap.to_dict() or {}).get("status") == "pending":
+            tx.update(khata_req_ref, {"status": "cancelled", "updated_at": now_iso()})
         if restored_stock is not None:
             tx.update(item_ref, {"stock_quantity": restored_stock, "is_available": item_data.get("disabled_by_admin") is not True, "updated_at": now_iso()})
         if ledger_ref and amount > 0:

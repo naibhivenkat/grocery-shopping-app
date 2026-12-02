@@ -240,7 +240,8 @@ class AmendmentTests(unittest.TestCase):
 
     def test_khata_delta_and_overpaid_manual_refund(self):
         self.ledger(balance=0)
-        self.place('khata')
+        placed = self.place('khata')
+        self.assertEqual(self.post(f"/vendors/khata/order-requests/{placed.json['khata_request_id']}/decision", {'decision': 'accepted'}, user='vendor').status_code, 200)
         self.store.data[(storage.KHATA_LEDGERS, 'legacy')]['balance'] = 10
         result = self.decide(self.propose())
         self.assertEqual(result.status_code, 200, result.json)
@@ -583,7 +584,9 @@ class AmendmentTests(unittest.TestCase):
         }, user='vendor', key='self-khata-rejected').status_code, 404)
 
         self.ledger(balance=0)
-        res = self.place('khata', quantity=4)  # 4 * 12.35 = 49.40 -> ledger balance = 49.40
+        res = self.place('khata', quantity=4)  # 4 * 12.35 = 49.40 -> pending until vendor accepts
+        self.assertEqual(self.store.data[(storage.KHATA_LEDGERS, 'legacy')]['balance'], 0)
+        self.assertEqual(self.post(f"/vendors/khata/order-requests/{res.json['khata_request_id']}/decision", {'decision': 'accepted'}, user='vendor').status_code, 200)
         self.assertEqual(self.store.data[(storage.KHATA_LEDGERS, 'legacy')]['balance'], 49.4)
         # Customer partially pays ₹20.00 against Khata -> balance = 29.40
         self.store.data[(storage.KHATA_LEDGERS, 'legacy')]['balance'] = 29.4
@@ -1155,8 +1158,8 @@ class AmendmentTests(unittest.TestCase):
         res = self.post('/orders', {'item_id': 'apple', 'quantity': 1, 'quantity_unit': 'piece', 'payment_method': 'khata', 'auto_open_ledger': True}, user='customer')
         self.assertEqual(res.status_code, 201)
         order_id = res.json['order_id']
-        # Progress to delivered: pending -> confirmed -> packed -> delivered
-        self.assertEqual(self.client.put(f'/vendors/orders/{order_id}/status', json={'status': 'confirmed'}, headers={'Authorization': 'Bearer vendor'}).status_code, 200)
+        # Vendor accepts Khata order request (transitions to confirmed), then packs & delivers
+        self.assertEqual(self.post(f"/vendors/khata/order-requests/{res.json['khata_request_id']}/decision", {'decision': 'accepted'}, user='vendor').status_code, 200)
         self.assertEqual(self.client.put(f'/vendors/orders/{order_id}/status', json={'status': 'packed'}, headers={'Authorization': 'Bearer vendor'}).status_code, 200)
         self.assertEqual(self.client.put(f'/vendors/orders/{order_id}/status', json={'status': 'delivered'}, headers={'Authorization': 'Bearer vendor'}).status_code, 200)
         # Both vendor proposal and customer request are rejected with 409
