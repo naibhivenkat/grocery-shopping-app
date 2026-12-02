@@ -509,6 +509,40 @@ def confirm_cash_payment(order_id):
                 return s_order.get("payment_status") == "paid"
             return s_order.get("payment_status") == "paid" and s_paid >= s_amt
 
+        stable_targets = sorted(
+            [
+                (
+                    s.reference.id,
+                    int((s.to_dict() or {}).get("pricing_revision") or 0),
+                    _money_paise((s.to_dict() or {}).get("total_price"), allow_zero=True),
+                )
+                for s in targets
+                if (s.to_dict() or {}).get("vendor_id") == g.user_id
+                and (s.to_dict() or {}).get("status") not in {"cancelled", "rejected", "removed"}
+            ],
+            key=lambda x: x[0],
+        )
+        stable_order_ids = [oid for oid, _, _ in stable_targets]
+        stable_revisions = {oid: rev_v for oid, rev_v, _ in stable_targets}
+        canonical_order_id = stable_order_ids[0] if stable_order_ids else ref.id
+        req_payload = request.get_json(silent=True)
+        caller_key = request.headers.get("Idempotency-Key") or (
+            (req_payload.get("idempotency_key") or req_payload.get("attempt_id"))
+            if isinstance(req_payload, dict)
+            else None
+        )
+        if caller_key and isinstance(caller_key, str) and caller_key.strip():
+            op_key = hashlib.sha256(
+                f"{batch_id or ref.id}:{caller_key.strip()}".encode()
+            ).hexdigest()[:24]
+        else:
+            stable_sig = ",".join(f"{oid}:{rev_v}:{amt_v}" for oid, rev_v, amt_v in stable_targets)
+            op_key = hashlib.sha256(
+                f"{batch_id or ref.id}:{stable_sig}".encode()
+            ).hexdigest()[:24]
+        op_ref = doc("cash_payment_confirmations", f"confirm_{op_key}")
+        op_snap = op_ref.get(transaction=tx)
+
         if order.get("payment_status") == "paid" and _is_line_settled(order):
             has_unsettled_sibling = any(
                 (s.to_dict() or {}).get("vendor_id") == g.user_id
@@ -517,7 +551,183 @@ def confirm_cash_payment(order_id):
                 for s in targets
             )
             if not has_unsettled_sibling:
-                return None, order.get("receipt_number")
+                target_map = {
+                    s.reference.id: (s.to_dict() or {})
+                    for s in targets
+                    if (s.to_dict() or {}).get("vendor_id") == g.user_id
+                    and (s.to_dict() or {}).get("status") not in {"cancelled", "rejected", "removed"}
+                }
+                payable_target_ids = sorted(
+                    oid
+                    for oid, t_o in target_map.items()
+                    if t_o.get("payment_exempt") is not True
+                    and _money_paise(t_o.get("total_price"), allow_zero=True) > 0
+                )
+                if not payable_target_ids:
+                    if any(
+                        _money_paise(t_o.get("total_price"), allow_zero=True) == 0
+                        and t_o.get("payment_exempt") is not True
+                        for t_o in target_map.values()
+                    ):
+                        raise KhataError("Zero payment requires a verified order discount", 409)
+                    return None, None
+                if not op_snap.exists:
+                    raise KhataError(
+                        "Whole-operation cash confirmation record is missing for paid order; reconciliation required",
+                        409,
+                    )
+                op_data = op_snap.to_dict() or {}
+                op_receipt = op_data.get("receipt_number")
+                op_order_ids = op_data.get("order_ids")
+                valid_op_order_ids = (
+                    isinstance(op_order_ids, list)
+                    and all(isinstance(oid, str) and bool(oid) for oid in op_order_ids)
+                    and len(set(op_order_ids)) == len(op_order_ids)
+                )
+                # Independently derive the exact expected target order set settled by this operation.
+                expected_paid_order_ids = []
+                for oid in payable_target_ids:
+                    t_o = target_map[oid]
+                    t_rec = t_o.get("receipt_number")
+                    if not t_rec:
+                        raise KhataError(
+                            "Order receipt evidence is missing on paid order; reconciliation required",
+                            409,
+                        )
+                    if t_rec == op_receipt:
+                        expected_paid_order_ids.append(oid)
+                    elif not _is_line_settled(t_o):
+                        raise KhataError(
+                            "Sibling order settlement state is inconsistent; reconciliation required",
+                            409,
+                        )
+                expected_paid_order_ids.sort()
+                if (
+                    op_data.get("batch_id") != (batch_id or ref.id)
+                    or op_data.get("order_id") != canonical_order_id
+                    or op_data.get("vendor_id") != order.get("vendor_id")
+                    or op_data.get("customer_id") != order.get("customer_id")
+                    or op_data.get("stable_revisions") != stable_revisions
+                    or op_data.get("stable_order_ids") != stable_order_ids
+                    or not op_receipt
+                    or not expected_paid_order_ids
+                    or not valid_op_order_ids
+                    or sorted(op_order_ids) != expected_paid_order_ids
+                ):
+                    raise KhataError("Idempotency conflict on cash payment confirmation", 409)
+
+                recon_revisions = {}
+                recon_khata_paise_by_ledger = {}
+                recon_non_khata_cash_paise = 0
+                for oid in expected_paid_order_ids:
+                    t_o = target_map.get(oid)
+                    if not t_o or t_o.get("receipt_number") != op_receipt:
+                        raise KhataError(
+                            "Order receipt evidence does not match confirmation record; reconciliation required",
+                            409,
+                        )
+                    t_amt_v = _money_paise(t_o.get("total_price"), allow_zero=True)
+                    raw_prior_paid = t_o.get("prior_partial_paid_paise")
+                    if not isinstance(raw_prior_paid, int) or not 0 <= raw_prior_paid <= t_amt_v:
+                        raise KhataError(
+                            "Prior partial payment evidence is missing on paid order; reconciliation required",
+                            409,
+                        )
+                    t_rem_orig = t_amt_v - raw_prior_paid
+                    recon_revisions[oid] = int(t_o.get("pricing_revision") or 0)
+                    t_lid = t_o.get("khata_ledger_id")
+                    if t_lid and t_o.get("payment_method") in {"khata", "credit"}:
+                        raw_kc = t_o.get("khata_credited_paise")
+                        if isinstance(raw_kc, int) and raw_kc >= 0:
+                            k_due_v = min(t_rem_orig, raw_kc)
+                        else:
+                            orig_c_snap = doc(KHATA_TRANSACTIONS, f"order_{oid}").get(transaction=tx)
+                            orig_c = orig_c_snap.to_dict() if orig_c_snap.exists else None
+                            allocs_map = (orig_c or {}).get("order_allocations") or {}
+                            if (
+                                orig_c
+                                and raw_prior_paid == 0
+                                and int(t_o.get("pricing_revision") or 0) == 0
+                                and orig_c.get("ledger_id") == t_lid
+                                and orig_c.get("type") == "credit"
+                                and orig_c.get("status") == "confirmed"
+                            ):
+                                if oid in allocs_map:
+                                    k_due_v = min(t_rem_orig, _money_paise(allocs_map[oid], allow_zero=True))
+                                elif orig_c.get("order_id") == oid:
+                                    k_due_v = min(t_rem_orig, _money_paise(orig_c.get("amount", 0), allow_zero=True))
+                                else:
+                                    raise KhataError(
+                                        "Cannot independently verify legacy Khata allocation on paid order; reconciliation required",
+                                        409,
+                                    )
+                            else:
+                                raise KhataError(
+                                    "Cannot independently verify legacy Khata allocation on paid order; reconciliation required",
+                                    409,
+                                )
+                        cash_due_v = max(t_rem_orig - k_due_v, 0)
+                        if k_due_v > 0:
+                            l_map = recon_khata_paise_by_ledger.setdefault(t_lid, {})
+                            l_map[oid] = k_due_v
+                        recon_non_khata_cash_paise += cash_due_v
+                    else:
+                        recon_non_khata_cash_paise += t_rem_orig
+
+                recon_khata_allocs = {
+                    lid: {oid: amt / 100 for oid, amt in sorted(amap.items())}
+                    for lid, amap in sorted(recon_khata_paise_by_ledger.items())
+                }
+                recon_khata_paise = sum(sum(amap.values()) for amap in recon_khata_paise_by_ledger.values())
+                for k_lid, amap in recon_khata_paise_by_ledger.items():
+                    a_sig = ",".join(
+                        f"{oid}:{recon_revisions.get(oid, 0)}:{amt}"
+                        for oid, amt in sorted(amap.items())
+                    )
+                    ck_key = hashlib.sha256(f"{batch_id or ref.id}:{k_lid}:{a_sig}".encode()).hexdigest()[:24]
+                    pt_snap = doc(KHATA_TRANSACTIONS, f"order_cash_khata_{ck_key}").get(transaction=tx)
+                    pt_data = pt_snap.to_dict() if pt_snap.exists else None
+                    if (
+                        not pt_data
+                        or pt_data.get("receipt_number") != op_receipt
+                        or _money_paise(pt_data.get("amount", 0), allow_zero=True) != sum(amap.values())
+                    ):
+                        raise KhataError(
+                            "Khata debit receipt evidence missing or mismatched for paid order; reconciliation required",
+                            409,
+                        )
+
+                expected_collected = recon_non_khata_cash_paise + recon_khata_paise
+                if (
+                    op_data.get("target_revisions") != recon_revisions
+                    or op_data.get("khata_allocations") != recon_khata_allocs
+                    or op_data.get("newly_deducted_khata_paise") != recon_khata_paise
+                    or op_data.get("non_khata_cash_paise") != recon_non_khata_cash_paise
+                    or op_data.get("cash_collected_paise") != expected_collected
+                ):
+                    raise KhataError("Idempotency conflict on cash payment confirmation", 409)
+
+                if batch_id and expected_collected > 0:
+                    b_snap = doc("order_batches", batch_id).get(transaction=tx)
+                    b_data = b_snap.to_dict() if b_snap.exists else None
+                    b_receipts = list((b_data or {}).get("cash_receipts") or [])
+                    matched_receipt = next(
+                        (
+                            r for r in b_receipts
+                            if isinstance(r, dict)
+                            and r.get("op_key") == op_key
+                            and r.get("receipt_number") == op_receipt
+                            and r.get("amount_paise") == expected_collected
+                        ),
+                        None,
+                    )
+                    if not b_data or matched_receipt is None:
+                        raise KhataError(
+                            "Batch cash receipt evidence missing or mismatched; reconciliation required",
+                            409,
+                        )
+
+                return None, op_receipt
 
         amount = _money_paise(order.get("total_price"), allow_zero=True)
         order_exempt = order.get("payment_exempt") is True
@@ -591,48 +801,159 @@ def confirm_cash_payment(order_id):
         timestamp = now_iso()
         receipt_target_ref = valid_payable_targets[0][0]
         receipt_no = f"REC-{timestamp[:7].replace('-', '')}-{receipt_target_ref.id[:6].upper()}"
-        khata_payable_by_ledger = {}
-        for _, t_order, t_amt in valid_payable_targets:
+        khata_allocations_by_ledger = {}
+        non_khata_cash_paise = 0
+        for t_ref, t_order, t_amt in valid_payable_targets:
+            t_paid = _money_paise(t_order.get("partial_amount_paid", 0), allow_zero=True)
+            t_rem = max(t_amt - t_paid, 0)
+            if t_rem <= 0:
+                continue
             t_ledger_id = t_order.get("khata_ledger_id")
             if t_ledger_id and t_order.get("payment_method") in {"khata", "credit"}:
-                t_paid = _money_paise(t_order.get("partial_amount_paid", 0), allow_zero=True)
-                t_rem = max(t_amt - t_paid, 0)
-                if t_rem > 0:
-                    khata_payable_by_ledger[t_ledger_id] = khata_payable_by_ledger.get(t_ledger_id, 0) + t_rem
+                raw_khata_credited = t_order.get("khata_credited_paise")
+                if isinstance(raw_khata_credited, int) and raw_khata_credited >= 0:
+                    khata_due = min(t_rem, raw_khata_credited)
+                else:
+                    # Legacy order without khata_credited_paise: only accept authoritative order_<id> credit txn
+                    # when unamended (pricing_revision == 0), zero prior partial payment (t_paid == 0), and exact amount match.
+                    orig_credit_snap = doc(KHATA_TRANSACTIONS, f"order_{t_ref.id}").get(transaction=tx)
+                    orig_credit = orig_credit_snap.to_dict() if orig_credit_snap.exists else None
+                    if (
+                        orig_credit
+                        and t_paid == 0
+                        and int(t_order.get("pricing_revision") or 0) == 0
+                        and orig_credit.get("ledger_id") == t_ledger_id
+                        and orig_credit.get("order_id") == t_ref.id
+                        and orig_credit.get("type") == "credit"
+                        and orig_credit.get("status") == "confirmed"
+                        and _money_paise(orig_credit.get("amount", 0), allow_zero=True) == t_amt
+                    ):
+                        khata_due = t_amt
+                    else:
+                        raise KhataError(
+                            "Order-specific Khata allocation is missing; reconciliation required",
+                            409,
+                        )
+                cash_due = max(t_rem - khata_due, 0)
+                if khata_due > 0:
+                    ledger_allocs = khata_allocations_by_ledger.setdefault(t_ledger_id, {})
+                    ledger_allocs[t_ref.id] = ledger_allocs.get(t_ref.id, 0) + khata_due
+                non_khata_cash_paise += cash_due
+            else:
+                non_khata_cash_paise += t_rem
+
+        expected_target_revisions = {
+            t_ref.id: int(t_order.get("pricing_revision") or 0)
+            for t_ref, t_order, _ in valid_payable_targets
+        }
+        expected_cash_collected_paise = non_khata_cash_paise + sum(
+            sum(amap.values()) for amap in khata_allocations_by_ledger.values()
+        )
+        expected_khata_allocs = {
+            lid: {oid: amt / 100 for oid, amt in sorted(amap.items())}
+            for lid, amap in sorted(khata_allocations_by_ledger.items())
+        }
+        expected_order_ids = sorted(t_ref.id for t_ref, _, _ in valid_payable_targets)
+
+        if op_snap.exists:
+            op_data = op_snap.to_dict() or {}
+            if (
+                op_data.get("batch_id") != (batch_id or ref.id)
+                or op_data.get("order_id") != canonical_order_id
+                or op_data.get("vendor_id") != order.get("vendor_id")
+                or op_data.get("customer_id") != order.get("customer_id")
+                or op_data.get("stable_revisions") != stable_revisions
+                or op_data.get("stable_order_ids") != stable_order_ids
+                or (
+                    valid_payable_targets
+                    and (
+                        op_data.get("target_revisions") != expected_target_revisions
+                        or op_data.get("order_ids") != expected_order_ids
+                        or op_data.get("non_khata_cash_paise") != non_khata_cash_paise
+                        or op_data.get("cash_collected_paise") != expected_cash_collected_paise
+                        or op_data.get("khata_allocations") != expected_khata_allocs
+                    )
+                )
+            ):
+                raise KhataError("Idempotency conflict on cash payment confirmation", 409)
+            op_receipt = op_data.get("receipt_number")
+            if not op_receipt:
+                raise KhataError("Prior cash confirmation is missing receipt evidence; reconciliation required", 409)
+            return None, op_receipt
 
         khata_ledger_updates = []
-        for k_ledger_id, k_amt_paise in khata_payable_by_ledger.items():
+        newly_deducted_khata_paise = 0
+        for k_ledger_id, alloc_map in khata_allocations_by_ledger.items():
+            k_amt_paise = sum(alloc_map.values())
+            if k_amt_paise <= 0:
+                continue
+            alloc_sig = ",".join(
+                f"{oid}:{expected_target_revisions.get(oid, 0)}:{amt}"
+                for oid, amt in sorted(alloc_map.items())
+            )
+            cash_khata_key = hashlib.sha256(
+                f"{batch_id or ref.id}:{k_ledger_id}:{alloc_sig}".encode()
+            ).hexdigest()[:24]
+            pay_txn_ref = doc(KHATA_TRANSACTIONS, f"order_cash_khata_{cash_khata_key}")
+            existing_pay_snap = pay_txn_ref.get(transaction=tx)
+            if existing_pay_snap.exists:
+                # A Khata debit exists without a matching whole-operation confirmation record: fail closed.
+                raise KhataError(
+                    "Partial Khata cash settlement detected without whole-operation confirmation; reconciliation required",
+                    409,
+                )
             k_ledger_ref = doc(KHATA_LEDGERS, k_ledger_id)
             k_ledger_snap = k_ledger_ref.get(transaction=tx)
             if not k_ledger_snap.exists:
-                continue
+                raise KhataError("Linked Khata ledger not found; reconciliation required", 409)
             k_ledger_data = k_ledger_snap.to_dict() or {}
             k_current_bal = _money_paise(k_ledger_data.get("balance", 0), allow_zero=True)
-            k_deduct = min(k_current_bal, k_amt_paise)
-            if k_deduct <= 0:
-                continue
-            rev = int(order.get("pricing_revision") or 0)
-            cash_khata_key = hashlib.sha256(
-                f"{batch_id or ref.id}:{k_ledger_id}:{rev}:{k_amt_paise}".encode()
-            ).hexdigest()[:24]
-            pay_txn_ref = doc(KHATA_TRANSACTIONS, f"order_cash_khata_{cash_khata_key}")
-            if pay_txn_ref.get(transaction=tx).exists:
-                continue
+            if k_current_bal < k_amt_paise:
+                raise KhataError(
+                    f"Khata ledger balance (INR {k_current_bal / 100:.2f}) is less than order Khata due "
+                    f"(INR {k_amt_paise / 100:.2f}); order-specific settlement reconciliation is required",
+                    409,
+                )
+            newly_deducted_khata_paise += k_amt_paise
             khata_ledger_updates.append((
                 k_ledger_ref,
                 k_current_bal,
-                k_current_bal - k_deduct,
-                k_deduct,
+                k_current_bal - k_amt_paise,
+                k_amt_paise,
                 k_ledger_id,
                 pay_txn_ref,
+                alloc_map,
             ))
 
+        cash_collected_paise = non_khata_cash_paise + newly_deducted_khata_paise
+        pre_receipts_len = None
+        if batch_id and cash_collected_paise > 0:
+            pre_batch_snap = doc("order_batches", batch_id).get(transaction=tx)
+            pre_receipts_len = len(list((pre_batch_snap.to_dict() or {}).get("cash_receipts") or []))
         cash_writes = cash_collection_plan(
-            tx, order, lookup=doc, collection=col, collected_paise=total_payable_amount
+            tx, order, lookup=doc, collection=col, collected_paise=cash_collected_paise
         )
+        if batch_id and cash_collected_paise > 0:
+            if len(cash_writes) != 1 or cash_writes[0][0].id != batch_id:
+                raise KhataError("Batch cash receipt append could not be verified; reconciliation required", 409)
+            receipts_list = cash_writes[0][1].get("cash_receipts")
+            if not isinstance(receipts_list, list) or len(receipts_list) != pre_receipts_len + 1:
+                raise KhataError("Batch cash receipt append could not be verified; reconciliation required", 409)
+            new_receipt = receipts_list[pre_receipts_len]
+            if (
+                not isinstance(new_receipt, dict)
+                or new_receipt.get("amount_paise") != cash_collected_paise
+                or "op_key" in new_receipt
+                or "receipt_number" in new_receipt
+            ):
+                raise KhataError("Batch cash receipt append could not be verified; reconciliation required", 409)
+            new_receipt["receipt_number"] = receipt_no
+            new_receipt["op_key"] = op_key
+        elif cash_writes:
+            raise KhataError("Unexpected batch cash receipt write; reconciliation required", 409)
 
         order_ref_text = order.get("order_reference") or ref.id
-        for k_ledger_ref, k_current_bal, k_new_bal, k_deduct, k_ledger_id, pay_txn_ref in khata_ledger_updates:
+        for k_ledger_ref, k_current_bal, k_new_bal, k_deduct, k_ledger_id, pay_txn_ref, alloc_map in khata_ledger_updates:
             tx.update(k_ledger_ref, {"balance": k_new_bal / 100, "updated_at": timestamp})
             tx.create(pay_txn_ref, {
                 "ledger_id": k_ledger_id,
@@ -641,6 +962,8 @@ def confirm_cash_payment(order_id):
                 "type": "debit",
                 "amount": k_deduct / 100,
                 "order_id": ref.id,
+                "order_ids": sorted(alloc_map.keys()),
+                "order_allocations": {oid: amt / 100 for oid, amt in sorted(alloc_map.items())},
                 "order_reference": order_ref_text,
                 "receipt_number": receipt_no,
                 "description": f"Cash payment for Order #{order_ref_text}",
@@ -652,9 +975,11 @@ def confirm_cash_payment(order_id):
                 "new_balance": k_new_bal / 100,
             })
         for t_ref, t_order, t_amt in valid_payable_targets:
+            t_prior_paid = _money_paise(t_order.get("partial_amount_paid", 0), allow_zero=True)
             tx.update(t_ref, legacy_patch(t_order, {
                 "payment_status": "paid",
                 "partial_amount_paid": t_amt / 100,
+                "prior_partial_paid_paise": t_prior_paid,
                 "due_amount": 0,
                 "paid_at": timestamp,
                 "payment_confirmed_by": g.user_id,
@@ -670,6 +995,22 @@ def confirm_cash_payment(order_id):
             }))
         for batch_ref, batch_changes in cash_writes:
             tx.set(batch_ref, batch_changes, merge=True)
+        tx.create(op_ref, {
+            "batch_id": batch_id or ref.id,
+            "order_id": canonical_order_id,
+            "vendor_id": order.get("vendor_id"),
+            "customer_id": order.get("customer_id"),
+            "target_revisions": expected_target_revisions,
+            "stable_revisions": stable_revisions,
+            "stable_order_ids": stable_order_ids,
+            "order_ids": expected_order_ids,
+            "non_khata_cash_paise": non_khata_cash_paise,
+            "newly_deducted_khata_paise": newly_deducted_khata_paise,
+            "cash_collected_paise": cash_collected_paise,
+            "khata_allocations": expected_khata_allocs,
+            "receipt_number": receipt_no,
+            "created_at": timestamp,
+        })
         event = notification_data(order["customer_id"], "order_payment", "Cash payment confirmed",
             f"The shop confirmed receipt of INR {total_payable_amount / 100:.2f} (Receipt #{receipt_no}).", ref.id)
         tx.set(col(NOTIFICATIONS).document(), event)
@@ -780,6 +1121,8 @@ def record_khata_order_payment(order_id):
             "type": "credit",
             "amount": credit_due / 100,
             "order_id": ref.id,
+            "order_ids": [t_ref.id for t_ref, _, _, _ in not_yet_on_khata],
+            "order_allocations": {t_ref.id: remaining / 100 for t_ref, _, remaining, _ in not_yet_on_khata},
             "order_reference": order_ref_text,
             "description": f"Order #{order_ref_text} recorded on Khata",
             "payment_method": "khata",
@@ -794,6 +1137,7 @@ def record_khata_order_payment(order_id):
             tx.update(t_ref, legacy_patch(t_order, {
                 "payment_method": "khata",
                 "khata_ledger_id": ledger_ref.id,
+                "khata_credited_paise": remaining,
                 "due_amount": remaining / 100,
                 "payment_status": "partially_paid" if already_paid > 0 else "pending",
                 "updated_at": timestamp,

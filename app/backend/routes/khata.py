@@ -406,14 +406,15 @@ def _moderate_payment(transaction_id, approve):
         if approve and amount > balance:
             raise KhataError("Payment exceeds current outstanding balance", 409)
         timestamp = now_iso()
+        new_bal = balance - amount
         changes = {"status": wanted, "reviewed_by": g.user_id, "reviewed_at": timestamp}
         if approve:
             changes["previous_balance"] = balance / 100
-            changes["new_balance"] = (balance - amount) / 100
+            changes["new_balance"] = new_bal / 100
             changes["receipt_number"] = f"REC-{timestamp[:7].replace('-', '')}-{txn_ref.id[:6].upper()}"
         tx.set(txn_ref, changes, merge=True)
         if approve:
-            tx.set(ledger_ref, {"balance": (balance - amount) / 100, "status": "active", "updated_at": timestamp}, merge=True)
+            tx.set(ledger_ref, {"balance": new_bal / 100, "status": "active", "updated_at": timestamp}, merge=True)
         event = notification_data(ledger["customer_id"], "khata_payment_approved" if approve else "khata_payment_rejected",
             "Payment approved" if approve else "Payment rejected", f"INR {amount / 100:.2f}", ledger_ref.id)
         tx.set(notification_ref, event)
@@ -453,8 +454,8 @@ def settle_ledger(ledger_id):
         _parties_txn(transaction, ledger.get("vendor_id"), ledger.get("customer_id"))
         balance = _money_paise(ledger.get("balance", 0), allow_zero=True)
         timestamp = now_iso()
+        receipt_no = f"REC-{timestamp[:7].replace('-', '')}-{txn_ref.id[:6].upper()}" if balance else None
         if balance:
-            receipt_no = f"REC-{timestamp[:7].replace('-', '')}-{txn_ref.id[:6].upper()}"
             transaction.set(txn_ref, {
                 "ledger_id": ledger_id,
                 "vendor_id": ledger.get("vendor_id"),
@@ -471,7 +472,8 @@ def settle_ledger(ledger_id):
                 "receipt_number": receipt_no,
             })
         transaction.set(ledger_ref, {"balance": 0.0, "status": "settled", "updated_at": timestamp}, merge=True)
-        return {"ok": True, "receipt_number": f"REC-{timestamp[:7].replace('-', '')}-{txn_ref.id[:6].upper()}" if balance else None}
+        # Do not infer per-order settlement from aggregate ledger balance; settle_ledger has no order_allocations contract.
+        return {"ok": True, "receipt_number": receipt_no}
 
     return jsonify(_settle(db().transaction()))
 
