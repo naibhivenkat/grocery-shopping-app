@@ -986,6 +986,66 @@ class AmendmentTests(unittest.TestCase):
         txns_after = [v for (c, _), v in self.store.data.items() if c == storage.KHATA_TRANSACTIONS and v.get('ledger_id') == ledger_id]
         self.assertEqual(len(txns_after), len(txns))
 
+    def test_khata_order_due_and_khata_settlement_without_cash_prompt(self):
+        from routes import khata as khata_routes
+        self.app.register_blueprint(khata_routes.khata_bp)
+        for name, value in (('doc', self.store.doc), ('col', self.store.col), ('db', lambda: self.store)):
+            current = patch.object(khata_routes, name, value)
+            current.start()
+            self.addCleanup(current.stop)
+        self.store.data[(storage.SHOP_ITEMS, 'apple')] = {
+            'vendor_id': 'vendor', 'price': 60.0, 'stock_quantity': 100, 'name': 'Apple',
+            'selling_unit': 'piece', 'pricing_quantity': 1, 'stock_unit': 'piece',
+        }
+        res = self.post('/orders', {'item_id': 'apple', 'quantity': 1, 'quantity_unit': 'piece', 'payment_method': 'cash'}, user='customer')
+        self.assertEqual(res.status_code, 201)
+        order_id = res.json['order_id']
+
+        # Recording on Khata shows due amount on order and ledger without marking paid or issuing cash receipt
+        k1 = self.post(f'/vendors/orders/{order_id}/payment/khata', user='vendor')
+        self.assertEqual(k1.status_code, 200, k1.json)
+        self.assertEqual(k1.json['amount'], 60.0)
+        self.assertEqual(k1.json['new_balance'], 60.0)
+        ledger_id = k1.json['ledger_id']
+        order_row = self.store.data[(storage.CUSTOMER_ORDERS, order_id)]
+        self.assertEqual(order_row['payment_method'], 'khata')
+        self.assertEqual(order_row['payment_status'], 'pending')
+        self.assertEqual(order_row['due_amount'], 60.0)
+        self.assertNotIn('receipt_number', order_row)
+        self.assertEqual(self.store.data[(storage.KHATA_LEDGERS, ledger_id)]['balance'], 60.0)
+
+        # Later settlement via Khata Settlements reduces balance to 0.0 and is idempotent
+        s1 = self.post('/khata/transactions', {
+            'ledger_id': ledger_id,
+            'type': 'debit',
+            'amount': 60.0,
+            'description': 'Khata settlement',
+            'payment_method': 'cash',
+        }, user='vendor', key='khata-settle-1')
+        self.assertEqual(s1.status_code, 201, s1.json)
+        self.assertEqual(s1.json['new_balance'], 0.0)
+        self.assertEqual(self.store.data[(storage.KHATA_LEDGERS, ledger_id)]['balance'], 0.0)
+        s2 = self.post('/khata/transactions', {
+            'ledger_id': ledger_id,
+            'type': 'debit',
+            'amount': 60.0,
+            'description': 'Khata settlement',
+            'payment_method': 'cash',
+        }, user='vendor', key='khata-settle-1')
+        self.assertEqual(s2.status_code, 200, s2.json)
+        txns = [v for (c, _), v in self.store.data.items() if c == storage.KHATA_TRANSACTIONS and v.get('ledger_id') == ledger_id]
+        self.assertEqual(len([t for t in txns if t['type'] == 'credit']), 1)
+        self.assertEqual(len([t for t in txns if t['type'] == 'debit']), 1)
+
+        # Existing cash payment flow remains unchanged
+        res_cash = self.post('/orders', {'item_id': 'apple', 'quantity': 1, 'quantity_unit': 'piece', 'payment_method': 'cash'}, user='customer')
+        self.assertEqual(res_cash.status_code, 201)
+        cash_order_id = res_cash.json['order_id']
+        c_cash = self.post(f'/vendors/orders/{cash_order_id}/payment/confirm', user='vendor')
+        self.assertEqual(c_cash.status_code, 200, c_cash.json)
+        self.assertIsNotNone(c_cash.json['receipt_number'])
+        self.assertEqual(self.store.data[(storage.CUSTOMER_ORDERS, cash_order_id)]['payment_status'], 'paid')
+
     def test_delivered_order_rejects_item_changes_but_allows_payment_settlement(self):
         self.store.data[(storage.SHOP_ITEMS, 'apple')] = {
             'vendor_id': 'vendor', 'price': 40.0, 'stock_quantity': 100, 'name': 'Apple',
