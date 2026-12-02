@@ -501,9 +501,7 @@ def _create_proposal(anchor, *, requested_by, kind, allow_price_edit, reserve_st
     if set(payload) - {'revision', 'reason', 'lines', 'kind'}:
         raise KhataError('Supply revision, reason and desired lines only')
     revision = _revision(payload.get('revision', 0))
-    reason = _text(payload.get('reason'), 'reason', 1000)
-    if not reason:
-        raise KhataError('A reason is required')
+    reason = _text(payload.get('reason'), 'reason', 1000) or ''
     key = request.headers.get('Idempotency-Key')
     if not isinstance(key, str) or not 8 <= len(key) <= 128:
         raise KhataError('Idempotency-Key must contain 8 to 128 characters')

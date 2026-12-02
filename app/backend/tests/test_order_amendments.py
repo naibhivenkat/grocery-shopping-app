@@ -904,3 +904,38 @@ class AmendmentTests(unittest.TestCase):
         self.assertEqual(k2.status_code, 200, k2.json)
         self.assertTrue(k2.json['already_on_khata'])
         self.assertEqual(self.store.data[(storage.KHATA_LEDGERS, k1.json['ledger_id'])]['balance'], 72.0)
+
+    def test_optional_blank_reason_customer_request_and_khata_cross_shop_isolation(self):
+        self.store.data[(storage.SHOP_ITEMS, 'apple')] = {
+            'vendor_id': 'vendor', 'price': 225.0, 'stock_quantity': 5000, 'name': 'Apple',
+            'selling_unit': 'kg', 'pricing_quantity': 1000, 'stock_unit': 'g',
+        }
+        # Self-test order (vendor == customer) and normal customer order
+        res = self.post('/orders', {'item_id': 'apple', 'quantity': 200, 'quantity_unit': 'g'}, user='vendor')
+        self.assertEqual(res.status_code, 201)
+        self_order_id = res.json['order_id']
+
+        # Customer (vendor in self-test) submits quantity change WITHOUT a reason (blank/omitted)
+        req = self.post(f'/orders/{self_order_id}/amendment-requests', {
+            'revision': 0,
+            'kind': 'customer_quantity_request',
+            'reason': '',
+            'lines': [{'item_id': 'apple', 'quantity': 300, 'quantity_unit': 'g', 'restock_removed': False}],
+        }, user='vendor', key='blank-reason-1')
+        self.assertEqual(req.status_code, 201, req.json)
+        self.assertEqual(req.json['reason'], '')
+
+        # Vendor approves -> total becomes 67.50
+        dec = self.post(f'/order-amendments/{req.json["uid"]}/decision', {'decision': 'accepted', 'revision': 0}, user='vendor')
+        self.assertEqual(dec.status_code, 200, dec.json)
+        self.assertEqual(self.store.data[(storage.CUSTOMER_ORDERS, self_order_id)]['total_price'], 67.5)
+
+        # Vendor records Khata on own shop's self-test order (does not fail with 'different shop owner')
+        k_self = self.post(f'/vendors/orders/{self_order_id}/payment/khata', user='vendor')
+        self.assertEqual(k_self.status_code, 200, k_self.json)
+        self.assertEqual(k_self.json['amount'], 67.5)
+
+        # Another vendor CANNOT record Khata on this shop's order (403 Not your order)
+        self.store.data[(storage.USERS, 'other_vendor')] = {'role': 'vendor', 'username': 'other'}
+        k_cross = self.post(f'/vendors/orders/{self_order_id}/payment/khata', user='other_vendor')
+        self.assertEqual(k_cross.status_code, 403)

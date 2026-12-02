@@ -675,7 +675,7 @@ def record_khata_order_payment(order_id):
         guard_order_mutation(tx, order, lookup=doc)
         if order.get("status") in {"cancelled", "rejected"} or order.get("refund_status"):
             raise KhataError("Order is no longer eligible for Khata recording", 409)
-        _parties_txn(tx, order.get("vendor_id"), order.get("customer_id"), allow_same_party=False)
+        _parties_txn(tx, order.get("vendor_id"), order.get("customer_id"), allow_same_party=True)
         batch_id = order.get("batch_id")
         targets = list(tx.get(col(CUSTOMER_ORDERS).where(filter=FieldFilter("batch_id", "==", batch_id)))) if batch_id else [snap]
 
