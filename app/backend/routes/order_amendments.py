@@ -1145,6 +1145,9 @@ def cancel_group_with_refunds(anchor, actor_id):
 
 def _eligible_excess_credit(tx, ctx):
     """Compute authoritative eligible excess credit (paise) and pending manual amendments."""
+    method = ctx['order'].get('payment_method')
+    if method in {'razorpay', 'upi'}:
+        return 0, [], 0, 'online_refund'
     total_paise = sum(_money_paise((r.to_dict() or {}).get('total_price', 0), allow_zero=True) for r in ctx['active'])
     raw_paid_paise = sum(_money_paise((r.to_dict() or {}).get('partial_amount_paid', 0), allow_zero=True) for r in ctx['rows'])
     overpaid_paise = max(raw_paid_paise - total_paise, 0)
