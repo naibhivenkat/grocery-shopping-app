@@ -8,7 +8,7 @@ from google.cloud.firestore_v1.base_query import FieldFilter
 
 from auth_utils import require_role
 from db import CUSTOMER_ORDERS, SHOP_ITEMS, USERS, NOTIFICATIONS, KHATA_LEDGERS, KHATA_TRANSACTIONS, col, db, doc, now_iso, to_dict
-from routes.khata import KhataError, _khata_error, _payload, _identifier, _text, _money_paise
+from routes.khata import KhataError, _MAX_PAISE, _khata_error, _parties_txn, _payload, _identifier, _text, _money_paise, lookup_ledger_txn
 from notification_delivery import notification_data, deliver_push
 from routes.measurement import FIELDS as UNIT_FIELDS, metadata, explicit, acknowledge
 from routes.order_amendments import guard_order_mutation, cash_collection_plan
@@ -656,3 +656,145 @@ def confirm_cash_payment(order_id):
     if event:
         deliver_push(event, lookup=doc)
     return jsonify({"ok": True, "receipt_number": receipt_no})
+
+
+@vendors_bp.post("/vendors/orders/<order_id>/payment/khata")
+@require_role("vendor")
+def record_khata_order_payment(order_id):
+    """Record an order's unpaid balance on the customer's Khata ledger (credit, not cash)."""
+    ref = doc(CUSTOMER_ORDERS, _identifier(order_id, "order_id"))
+
+    @firestore.transactional
+    def record(tx):
+        snap = ref.get(transaction=tx)
+        order = snap.to_dict() or {}
+        if not snap.exists:
+            raise KhataError("Order not found", 404)
+        if order.get("vendor_id") != g.user_id:
+            raise KhataError("Not your order", 403)
+        guard_order_mutation(tx, order, lookup=doc)
+        if order.get("status") in {"cancelled", "rejected"} or order.get("refund_status"):
+            raise KhataError("Order is no longer eligible for Khata recording", 409)
+        _parties_txn(tx, order.get("vendor_id"), order.get("customer_id"), allow_same_party=False)
+        batch_id = order.get("batch_id")
+        targets = list(tx.get(col(CUSTOMER_ORDERS).where(filter=FieldFilter("batch_id", "==", batch_id)))) if batch_id else [snap]
+
+        unpaid_lines = []
+        not_yet_on_khata = []
+        total_due = 0
+        credit_due = 0
+        for s in targets:
+            s_order = s.to_dict() or {}
+            if s_order.get("vendor_id") != g.user_id or s_order.get("status") in {"cancelled", "rejected", "removed"}:
+                continue
+            if s_order.get("payment_exempt") is True:
+                continue
+            amt = _money_paise(s_order.get("total_price"), allow_zero=True)
+            already_paid = _money_paise(s_order.get("partial_amount_paid", 0), allow_zero=True)
+            remaining = max(amt - already_paid, 0)
+            if remaining <= 0 or s_order.get("payment_status") == "paid":
+                continue
+            unpaid_lines.append((s.reference, s_order, remaining, already_paid))
+            total_due += remaining
+            if s_order.get("payment_method") not in {"khata", "credit"} or not s_order.get("khata_ledger_id"):
+                not_yet_on_khata.append((s.reference, s_order, remaining, already_paid))
+                credit_due += remaining
+
+        if not unpaid_lines or total_due <= 0:
+            raise KhataError("No outstanding balance to record on Khata", 409)
+
+        ledger_ref, ledger_data, ledger_exists = lookup_ledger_txn(tx, order["vendor_id"], order["customer_id"])
+        if ledger_exists and ledger_data.get("status") not in {None, "active"}:
+            raise KhataError("Customer Khata ledger is not active", 409)
+
+        if not not_yet_on_khata:
+            return None, {
+                "ok": True,
+                "already_on_khata": True,
+                "ledger_id": ledger_ref.id,
+                "amount": total_due / 100,
+                "new_balance": float(ledger_data.get("balance") or 0),
+            }
+
+        rev = int(order.get("pricing_revision") or 0)
+        txn_key = hashlib.sha256(f"{batch_id or ref.id}:{rev}".encode()).hexdigest()[:24]
+        txn_ref = doc(KHATA_TRANSACTIONS, f"order_khata_{txn_key}")
+        existing_txn = txn_ref.get(transaction=tx)
+        if existing_txn.exists:
+            existing = existing_txn.to_dict() or {}
+            return None, {
+                "ok": True,
+                "already_on_khata": True,
+                "ledger_id": ledger_ref.id,
+                "transaction_id": txn_ref.id,
+                "amount": existing.get("amount", credit_due / 100),
+                "new_balance": existing.get("new_balance", float(ledger_data.get("balance") or 0)),
+            }
+
+        current_bal = _money_paise(ledger_data.get("balance", 0), allow_zero=True) if ledger_exists else 0
+        new_bal = current_bal + credit_due
+        if new_bal > _MAX_PAISE:
+            raise KhataError("Khata balance exceeds supported limit", 409)
+
+        timestamp = now_iso()
+        if not ledger_exists:
+            tx.set(ledger_ref, {
+                "vendor_id": order["vendor_id"],
+                "customer_id": order["customer_id"],
+                "balance": new_bal / 100,
+                "status": "active",
+                "created_at": timestamp,
+                "updated_at": timestamp,
+            })
+        else:
+            tx.update(ledger_ref, {"balance": new_bal / 100, "status": "active", "updated_at": timestamp})
+
+        order_ref_text = order.get("order_reference") or ref.id
+        tx.create(txn_ref, {
+            "ledger_id": ledger_ref.id,
+            "vendor_id": order["vendor_id"],
+            "customer_id": order["customer_id"],
+            "type": "credit",
+            "amount": credit_due / 100,
+            "order_id": ref.id,
+            "order_reference": order_ref_text,
+            "description": f"Order #{order_ref_text} recorded on Khata",
+            "payment_method": "khata",
+            "status": "confirmed",
+            "recorded_by": g.user_id,
+            "created_at": timestamp,
+            "previous_balance": current_bal / 100,
+            "new_balance": new_bal / 100,
+        })
+
+        for t_ref, t_order, remaining, already_paid in unpaid_lines:
+            tx.update(t_ref, legacy_patch(t_order, {
+                "payment_method": "khata",
+                "khata_ledger_id": ledger_ref.id,
+                "due_amount": remaining / 100,
+                "payment_status": "partially_paid" if already_paid > 0 else "pending",
+                "updated_at": timestamp,
+            }))
+
+        event = notification_data(
+            order["customer_id"],
+            "khata_transaction",
+            "Order added to Khata",
+            f"INR {credit_due / 100:.2f} for Order #{order_ref_text} was recorded on your Khata.",
+            ref.id,
+        )
+        tx.set(col(NOTIFICATIONS).document(), event)
+        return event, {
+            "ok": True,
+            "already_on_khata": False,
+            "ledger_id": ledger_ref.id,
+            "transaction_id": txn_ref.id,
+            "amount": credit_due / 100,
+            "previous_balance": current_bal / 100,
+            "new_balance": new_bal / 100,
+        }
+
+    event, body = record(db().transaction())
+    if event:
+        deliver_push(event, lookup=doc)
+    return jsonify(body)

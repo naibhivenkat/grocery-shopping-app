@@ -852,3 +852,55 @@ class AmendmentTests(unittest.TestCase):
         self.assertEqual(paid_res.json['status'], 'paid')
         self.assertEqual(self.store.data[(storage.CUSTOMER_ORDERS, row_id)]['payment_status'], 'paid')
         self.assertEqual(self.store.data[(storage.CUSTOMER_ORDERS, row_id)]['due_amount'], 0)
+
+    def test_unified_qty_and_price_amendment_and_khata_order_recording(self):
+        self.store.data[(storage.SHOP_ITEMS, 'apple')] = {
+            'vendor_id': 'vendor', 'price': 225.0, 'stock_quantity': 5000, 'name': 'Apple',
+            'selling_unit': 'kg', 'pricing_quantity': 1000, 'stock_unit': 'g',
+        }
+        res = self.post('/orders', {'item_id': 'apple', 'quantity': 200, 'quantity_unit': 'g'})
+        self.assertEqual(res.status_code, 201)
+        order_id = res.json['order_id']
+
+        # Unified amendment changing BOTH quantity (200g -> 300g) and rate (225 -> 240/kg) -> ₹72.00
+        prop = self.post(f'/vendors/orders/{order_id}/amendments', {
+            'revision': 0,
+            'reason': 'Combined weight and rate update',
+            'lines': [{
+                'item_id': 'apple',
+                'quantity': 300,
+                'quantity_unit': 'g',
+                'restock_removed': False,
+                'unit_price': 240.0,
+            }],
+        }, user='vendor', key='unified-1')
+        self.assertEqual(prop.status_code, 201, prop.json)
+        self.assertEqual(prop.json['old_total'], 45.0)
+        self.assertEqual(prop.json['new_total'], 72.0)
+        self.assertEqual(prop.json['lines'][0]['original_unit_price'], 225.0)
+        self.assertEqual(prop.json['lines'][0]['item_selling_price'], 240.0)
+
+        # Single customer approval applies both qty and rate
+        dec = self.post(f'/order-amendments/{prop.json["uid"]}/decision', {'decision': 'accepted', 'revision': 0}, user='customer')
+        self.assertEqual(dec.status_code, 200, dec.json)
+        row = self.store.data[(storage.CUSTOMER_ORDERS, order_id)]
+        self.assertEqual(row['quantity'], 300)
+        self.assertEqual(row['item_selling_price'], 240.0)
+        self.assertEqual(row['total_price'], 72.0)
+
+        # Vendor records unpaid balance on Khata (credit transaction, NOT cash receipt)
+        k1 = self.post(f'/vendors/orders/{order_id}/payment/khata', user='vendor')
+        self.assertEqual(k1.status_code, 200, k1.json)
+        self.assertFalse(k1.json['already_on_khata'])
+        self.assertEqual(k1.json['amount'], 72.0)
+        self.assertEqual(k1.json['new_balance'], 72.0)
+        row_after = self.store.data[(storage.CUSTOMER_ORDERS, order_id)]
+        self.assertEqual(row_after['payment_method'], 'khata')
+        self.assertEqual(row_after['payment_status'], 'pending')
+        self.assertNotIn('receipt_number', row_after)
+
+        # Duplicate Khata call is idempotent and does not double-credit
+        k2 = self.post(f'/vendors/orders/{order_id}/payment/khata', user='vendor')
+        self.assertEqual(k2.status_code, 200, k2.json)
+        self.assertTrue(k2.json['already_on_khata'])
+        self.assertEqual(self.store.data[(storage.KHATA_LEDGERS, k1.json['ledger_id'])]['balance'], 72.0)
