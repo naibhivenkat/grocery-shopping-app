@@ -591,32 +591,55 @@ def confirm_cash_payment(order_id):
         timestamp = now_iso()
         receipt_target_ref = valid_payable_targets[0][0]
         receipt_no = f"REC-{timestamp[:7].replace('-', '')}-{receipt_target_ref.id[:6].upper()}"
-        khata_ledger_id = order.get("khata_ledger_id")
-        ledger_ref = None
-        ledger_data = None
-        current_bal = None
-        new_bal = None
-        if khata_ledger_id:
-            ledger_ref = doc(KHATA_LEDGERS, khata_ledger_id)
-            ledger_snap = ledger_ref.get(transaction=tx)
-            if ledger_snap.exists:
-                ledger_data = ledger_snap.to_dict() or {}
-                current_bal = _money_paise(ledger_data.get("balance", 0), allow_zero=True)
-                new_bal = max(0, current_bal - total_payable_amount)
+        khata_payable_by_ledger = {}
+        for _, t_order, t_amt in valid_payable_targets:
+            t_ledger_id = t_order.get("khata_ledger_id")
+            if t_ledger_id and t_order.get("payment_method") in {"khata", "credit"}:
+                t_paid = _money_paise(t_order.get("partial_amount_paid", 0), allow_zero=True)
+                t_rem = max(t_amt - t_paid, 0)
+                if t_rem > 0:
+                    khata_payable_by_ledger[t_ledger_id] = khata_payable_by_ledger.get(t_ledger_id, 0) + t_rem
+
+        khata_ledger_updates = []
+        for k_ledger_id, k_amt_paise in khata_payable_by_ledger.items():
+            k_ledger_ref = doc(KHATA_LEDGERS, k_ledger_id)
+            k_ledger_snap = k_ledger_ref.get(transaction=tx)
+            if not k_ledger_snap.exists:
+                continue
+            k_ledger_data = k_ledger_snap.to_dict() or {}
+            k_current_bal = _money_paise(k_ledger_data.get("balance", 0), allow_zero=True)
+            k_deduct = min(k_current_bal, k_amt_paise)
+            if k_deduct <= 0:
+                continue
+            rev = int(order.get("pricing_revision") or 0)
+            cash_khata_key = hashlib.sha256(
+                f"{batch_id or ref.id}:{k_ledger_id}:{rev}:{k_amt_paise}".encode()
+            ).hexdigest()[:24]
+            pay_txn_ref = doc(KHATA_TRANSACTIONS, f"order_cash_khata_{cash_khata_key}")
+            if pay_txn_ref.get(transaction=tx).exists:
+                continue
+            khata_ledger_updates.append((
+                k_ledger_ref,
+                k_current_bal,
+                k_current_bal - k_deduct,
+                k_deduct,
+                k_ledger_id,
+                pay_txn_ref,
+            ))
+
         cash_writes = cash_collection_plan(
             tx, order, lookup=doc, collection=col, collected_paise=total_payable_amount
         )
 
-        if ledger_ref and ledger_data is not None:
-            tx.update(ledger_ref, {"balance": new_bal / 100, "updated_at": timestamp})
-            pay_txn_ref = col(KHATA_TRANSACTIONS).document()
-            order_ref_text = order.get("order_reference") or ref.id
+        order_ref_text = order.get("order_reference") or ref.id
+        for k_ledger_ref, k_current_bal, k_new_bal, k_deduct, k_ledger_id, pay_txn_ref in khata_ledger_updates:
+            tx.update(k_ledger_ref, {"balance": k_new_bal / 100, "updated_at": timestamp})
             tx.create(pay_txn_ref, {
-                "ledger_id": khata_ledger_id,
+                "ledger_id": k_ledger_id,
                 "vendor_id": order.get("vendor_id"),
                 "customer_id": order.get("customer_id"),
                 "type": "debit",
-                "amount": total_payable_amount / 100,
+                "amount": k_deduct / 100,
                 "order_id": ref.id,
                 "order_reference": order_ref_text,
                 "receipt_number": receipt_no,
@@ -625,8 +648,8 @@ def confirm_cash_payment(order_id):
                 "status": "confirmed",
                 "recorded_by": g.user_id,
                 "created_at": timestamp,
-                "previous_balance": current_bal / 100,
-                "new_balance": new_bal / 100,
+                "previous_balance": k_current_bal / 100,
+                "new_balance": k_new_bal / 100,
             })
         for t_ref, t_order, t_amt in valid_payable_targets:
             tx.update(t_ref, legacy_patch(t_order, {

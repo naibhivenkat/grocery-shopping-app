@@ -939,3 +939,137 @@ class AmendmentTests(unittest.TestCase):
         self.store.data[(storage.USERS, 'other_vendor')] = {'role': 'vendor', 'username': 'other'}
         k_cross = self.post(f'/vendors/orders/{self_order_id}/payment/khata', user='other_vendor')
         self.assertEqual(k_cross.status_code, 403)
+
+    def test_khata_then_cash_settlement_reconciliation_and_idempotency(self):
+        # 1. Place cash order for 50.00, confirm, then amend to 100.00 (50.00 additional due).
+        self.store.data[(storage.SHOP_ITEMS, 'apple')] = {
+            'vendor_id': 'vendor', 'price': 50.0, 'stock_quantity': 100, 'name': 'Apple',
+            'selling_unit': 'piece', 'pricing_quantity': 1, 'stock_unit': 'piece',
+        }
+        res = self.post('/orders', {'item_id': 'apple', 'quantity': 1, 'quantity_unit': 'piece', 'payment_method': 'cash'}, user='customer')
+        self.assertEqual(res.status_code, 201)
+        order_id = res.json['order_id']
+        # Confirm initial 50.00 cash
+        c0 = self.post(f'/vendors/orders/{order_id}/payment/confirm', user='vendor')
+        self.assertEqual(c0.status_code, 200)
+        # Amend to 2 pieces (100.00 total -> 50.00 additional due)
+        prop = self.post(f'/vendors/orders/{order_id}/amendments', {
+            'revision': 0,
+            'lines': [{'item_id': 'apple', 'quantity': 2, 'quantity_unit': 'piece'}],
+        }, user='vendor', key='khata-cash-seq-1')
+        self.assertEqual(prop.status_code, 201)
+        dec = self.post(f'/order-amendments/{prop.json["uid"]}/decision', {'decision': 'accepted', 'revision': 0}, user='customer')
+        self.assertEqual(dec.status_code, 200)
+        # Vendor records 50.00 difference on Khata
+        k1 = self.post(f'/vendors/orders/{order_id}/payment/khata', user='vendor')
+        self.assertEqual(k1.status_code, 200, k1.json)
+        self.assertEqual(k1.json['amount'], 50.0)
+        self.assertEqual(k1.json['new_balance'], 50.0)
+        ledger_id = k1.json['ledger_id']
+        # Vendor then settles that 50.00 Khata balance in Cash
+        c1 = self.post(f'/vendors/orders/{order_id}/payment/confirm', user='vendor')
+        self.assertEqual(c1.status_code, 200, c1.json)
+        self.assertIsNotNone(c1.json['receipt_number'])
+        # Ledger balance is now 0.0, order is paid with due 0.0
+        self.assertEqual(self.store.data[(storage.KHATA_LEDGERS, ledger_id)]['balance'], 0.0)
+        order_row = self.store.data[(storage.CUSTOMER_ORDERS, order_id)]
+        self.assertEqual(order_row['payment_status'], 'paid')
+        self.assertEqual(order_row['due_amount'], 0)
+        self.assertEqual(order_row['partial_amount_paid'], 100.0)
+        # Exactly 1 credit (50.0) and 1 debit (50.0, cash) exist
+        txns = [v for (c, _), v in self.store.data.items() if c == storage.KHATA_TRANSACTIONS and v.get('ledger_id') == ledger_id]
+        self.assertEqual(len([t for t in txns if t['type'] == 'credit']), 1)
+        self.assertEqual(len([t for t in txns if t['type'] == 'debit' and t.get('payment_method') == 'cash']), 1)
+        # Retry cash confirmation -> idempotent, no duplicate debit
+        c2 = self.post(f'/vendors/orders/{order_id}/payment/confirm', user='vendor')
+        self.assertEqual(c2.status_code, 200)
+        txns_after = [v for (c, _), v in self.store.data.items() if c == storage.KHATA_TRANSACTIONS and v.get('ledger_id') == ledger_id]
+        self.assertEqual(len(txns_after), len(txns))
+
+    def test_delivered_order_rejects_item_changes_but_allows_payment_settlement(self):
+        self.store.data[(storage.SHOP_ITEMS, 'apple')] = {
+            'vendor_id': 'vendor', 'price': 40.0, 'stock_quantity': 100, 'name': 'Apple',
+            'selling_unit': 'piece', 'pricing_quantity': 1, 'stock_unit': 'piece',
+        }
+        res = self.post('/orders', {'item_id': 'apple', 'quantity': 1, 'quantity_unit': 'piece', 'payment_method': 'khata', 'auto_open_ledger': True}, user='customer')
+        self.assertEqual(res.status_code, 201)
+        order_id = res.json['order_id']
+        # Progress to delivered: pending -> confirmed -> packed -> delivered
+        self.assertEqual(self.client.put(f'/vendors/orders/{order_id}/status', json={'status': 'confirmed'}, headers={'Authorization': 'Bearer vendor'}).status_code, 200)
+        self.assertEqual(self.client.put(f'/vendors/orders/{order_id}/status', json={'status': 'packed'}, headers={'Authorization': 'Bearer vendor'}).status_code, 200)
+        self.assertEqual(self.client.put(f'/vendors/orders/{order_id}/status', json={'status': 'delivered'}, headers={'Authorization': 'Bearer vendor'}).status_code, 200)
+        # Both vendor proposal and customer request are rejected with 409
+        p = self.post(f'/vendors/orders/{order_id}/amendments', {
+            'revision': 0, 'lines': [{'item_id': 'apple', 'quantity': 2, 'quantity_unit': 'piece'}],
+        }, user='vendor', key='deliv-v-1')
+        self.assertEqual(p.status_code, 409)
+        c = self.post(f'/orders/{order_id}/amendment-requests', {
+            'revision': 0, 'kind': 'customer_quantity_request', 'lines': [{'item_id': 'apple', 'quantity': 2, 'quantity_unit': 'piece'}],
+        }, user='customer', key='deliv-c-1')
+        self.assertEqual(c.status_code, 409)
+        # Post-delivery cash settlement still works
+        pay = self.post(f'/vendors/orders/{order_id}/payment/confirm', user='vendor')
+        self.assertEqual(pay.status_code, 200)
+        self.assertEqual(self.store.data[(storage.CUSTOMER_ORDERS, order_id)]['payment_status'], 'paid')
+
+    def test_excess_credit_request_workflow_isolation_and_idempotency(self):
+        self.store.data[(storage.SHOP_ITEMS, 'apple')] = {
+            'vendor_id': 'vendor', 'price': 50.0, 'stock_quantity': 100, 'name': 'Apple',
+            'selling_unit': 'piece', 'pricing_quantity': 1, 'stock_unit': 'piece',
+        }
+        self.store.data[(storage.USERS, 'other_customer')] = {'role': 'customer', 'username': 'other_cust'}
+        self.store.data[(storage.USERS, 'other_vendor')] = {'role': 'vendor', 'username': 'other_vend'}
+
+        res = self.post('/orders', {'item_id': 'apple', 'quantity': 2, 'quantity_unit': 'piece', 'payment_method': 'cash'}, user='customer')
+        self.assertEqual(res.status_code, 201)
+        order_id = res.json['order_id']
+        self.assertEqual(self.post(f'/vendors/orders/{order_id}/payment/confirm', user='vendor').status_code, 200)
+        # Reduce order from 100.00 -> 50.00 creating 50.00 cash overpayment/manual refund due
+        prop = self.post(f'/vendors/orders/{order_id}/amendments', {
+            'revision': 0, 'lines': [{'item_id': 'apple', 'quantity': 1, 'quantity_unit': 'piece'}],
+        }, user='vendor', key='ecr-prop-1')
+        self.assertEqual(prop.status_code, 201)
+        self.assertEqual(self.post(f'/order-amendments/{prop.json["uid"]}/decision', {'decision': 'accepted', 'revision': 0}, user='customer').status_code, 200)
+
+        # Cross-shop / other user cannot list or create excess credit request
+        self.assertEqual(self.client.get(f'/orders/{order_id}/excess-credit-requests', headers={'Authorization': 'Bearer other_customer'}).status_code, 403)
+        self.assertEqual(self.post(f'/orders/{order_id}/excess-credit-requests', {'reason': 'refund'}, user='other_customer', key='ecr-c-bad').status_code, 403)
+
+        # Customer creates excess credit request
+        ecr = self.post(f'/orders/{order_id}/excess-credit-requests', {'reason': 'Please settle excess'}, user='customer', key='ecr-c-1')
+        self.assertEqual(ecr.status_code, 201, ecr.json)
+        req_id = ecr.json['uid']
+        self.assertEqual(ecr.json['amount'], 50.0)
+        self.assertEqual(ecr.json['status'], 'pending')
+
+        # Duplicate submission with same key is idempotent
+        ecr_dup = self.post(f'/orders/{order_id}/excess-credit-requests', {'reason': 'Please settle excess'}, user='customer', key='ecr-c-1')
+        self.assertEqual(ecr_dup.status_code, 200)
+        self.assertEqual(ecr_dup.json['uid'], req_id)
+
+        # Other vendor cannot decide
+        self.assertEqual(self.post(f'/excess-credit-requests/{req_id}/decision', {'decision': 'accepted'}, user='other_vendor').status_code, 403)
+
+        # Vendor rejects first -> status rejected, no money movement
+        rej = self.post(f'/excess-credit-requests/{req_id}/decision', {'decision': 'rejected', 'reason': 'Will adjust next bill'}, user='vendor')
+        self.assertEqual(rej.status_code, 200, rej.json)
+        self.assertEqual(rej.json['status'], 'rejected')
+
+        # Customer submits new request and vendor accepts
+        ecr2 = self.post(f'/orders/{order_id}/excess-credit-requests', {'reason': 'Adjust now'}, user='customer', key='ecr-c-2')
+        self.assertEqual(ecr2.status_code, 201, ecr2.json)
+        req2_id = ecr2.json['uid']
+        acc = self.post(f'/excess-credit-requests/{req2_id}/decision', {'decision': 'accepted', 'reason': 'Settled at counter'}, user='vendor')
+        self.assertEqual(acc.status_code, 200, acc.json)
+        self.assertEqual(acc.json['status'], 'accepted')
+
+        # Repeated accept is idempotent; reject after accept fails 409
+        acc2 = self.post(f'/excess-credit-requests/{req2_id}/decision', {'decision': 'accepted'}, user='vendor')
+        self.assertEqual(acc2.status_code, 200)
+        self.assertEqual(self.post(f'/excess-credit-requests/{req2_id}/decision', {'decision': 'rejected'}, user='vendor').status_code, 409)
+
+        # Customer sees accepted status and 0 remaining eligible excess
+        listed = self.client.get(f'/orders/{order_id}/excess-credit-requests', headers={'Authorization': 'Bearer customer'})
+        self.assertEqual(listed.status_code, 200)
+        self.assertEqual(listed.json['eligible_excess_amount'], 0.0)
+        self.assertEqual(listed.json['requests'][0]['status'], 'accepted')

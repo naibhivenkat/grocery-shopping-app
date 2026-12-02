@@ -16,7 +16,7 @@ from google.cloud.firestore_v1.base_query import FieldFilter
 from auth_utils import require_auth, require_role
 from db import CUSTOMER_ORDERS, KHATA_LEDGERS, KHATA_TRANSACTIONS, NOTIFICATIONS, SHOP_ITEMS, USERS, col, db, doc, now_iso, to_dict
 from notification_delivery import notification_data, deliver_push
-from routes.khata import KhataError, _khata_error, _identifier, _money_paise, _payload, _text, _MAX_PAISE, _parties_txn
+from routes.khata import KhataError, _khata_error, _identifier, _money_paise, _payload, _text, _MAX_PAISE, _parties_txn, lookup_ledger_txn
 from routes.measurement import metadata, explicit, acknowledge, line_paise, quantity_label, same_base
 from routes.discounts import allocate, rules
 from decimal import Decimal, ROUND_HALF_UP
@@ -24,6 +24,7 @@ from decimal import Decimal, ROUND_HALF_UP
 order_amendments_bp = Blueprint('order_amendments', __name__)
 order_amendments_bp.register_error_handler(KhataError, _khata_error)
 AMENDMENTS = 'order_amendments'
+EXCESS_CREDIT_REQUESTS = 'excess_credit_requests'
 REFUNDS = 'order_amendment_refunds'
 QUOTAS = 'payment_refund_quotas'
 OPEN = {'pending', 'awaiting_payment', 'pending_vendor_approval'}
@@ -1140,3 +1141,282 @@ def cancel_group_with_refunds(anchor, actor_id):
     return {'status': 'completed' if status == 'none' else status,
             'amount_paise': _money_paise(latest.get('refund_due', 0), allow_zero=True),
             'amendment_id': proposal['uid'], 'refund_method': latest.get('refund_method')}
+
+
+def _eligible_excess_credit(tx, ctx):
+    """Compute authoritative eligible excess credit (paise) and pending manual amendments."""
+    total_paise = sum(_money_paise((r.to_dict() or {}).get('total_price', 0), allow_zero=True) for r in ctx['active'])
+    raw_paid_paise = sum(_money_paise((r.to_dict() or {}).get('partial_amount_paid', 0), allow_zero=True) for r in ctx['rows'])
+    overpaid_paise = max(raw_paid_paise - total_paise, 0)
+    settled_paise = _money_paise(ctx['batch'].get('excess_credit_settled_paise', 0), allow_zero=True)
+    overpaid_remaining = max(overpaid_paise - settled_paise, 0)
+
+    amendment_snaps = list(tx.get(col(AMENDMENTS).where(filter=FieldFilter('batch_id', '==', ctx['batch_id']))))
+    pending_manual_snaps = []
+    pending_manual_paise = 0
+    for snap in amendment_snaps:
+        row = snap.to_dict() or {}
+        if row.get('status') == 'applied' and row.get('cash_refund_status') == 'pending':
+            amt = _money_paise(row.get('cash_refund_amount', 0), allow_zero=True)
+            if amt > 0:
+                pending_manual_paise += amt
+                pending_manual_snaps.append(snap)
+
+    eligible_paise = max(overpaid_remaining, pending_manual_paise)
+    source_type = 'khata_repayment' if ctx['order'].get('payment_method') in {'khata', 'credit'} else 'cash_overpayment'
+    return eligible_paise, pending_manual_snaps, settled_paise, source_type
+
+
+def _accounting_effect_preview(tx, ctx, eligible_paise):
+    ledger_ref, ledger_data, ledger_exists = lookup_ledger_txn(tx, ctx['vendor_id'], ctx['customer_id'])
+    ledger_bal = _money_paise((ledger_data or {}).get('balance', 0), allow_zero=True) if ledger_exists else 0
+    if ledger_exists and (ledger_data or {}).get('status') in {None, 'active'} and ledger_bal > 0:
+        khata_offset = min(ledger_bal, eligible_paise)
+        manual_rem = max(eligible_paise - khata_offset, 0)
+        if manual_rem > 0:
+            return (
+                f'Applies INR {khata_offset / 100:.2f} to reduce Khata due and records '
+                f'INR {manual_rem / 100:.2f} as vendor-confirmed manual shop settlement (not an online bank refund).'
+            )
+        return f'Applies INR {khata_offset / 100:.2f} to reduce customer Khata balance.'
+    return (
+        f'Records vendor-confirmed manual shop settlement of INR {eligible_paise / 100:.2f} '
+        '(cash/credit at shop; not an online bank refund).'
+    )
+
+
+@order_amendments_bp.get('/orders/<anchor>/excess-credit-requests')
+@require_role('customer', 'vendor', 'service')
+def list_excess_credit_requests(anchor):
+    anchor = _identifier(anchor, 'order_id')
+
+    @firestore.transactional
+    def load(tx):
+        ctx = _load_group(tx, anchor)
+        if g.user_id not in {ctx['customer_id'], ctx['vendor_id']}:
+            raise KhataError('This order belongs to another account', 403)
+        eligible_paise, _, _, source_type = _eligible_excess_credit(tx, ctx)
+        effect = _accounting_effect_preview(tx, ctx, eligible_paise) if eligible_paise > 0 else ''
+        snaps = list(tx.get(col(EXCESS_CREDIT_REQUESTS).where(filter=FieldFilter('batch_id', '==', ctx['batch_id']))))
+        requests = sorted(
+            [{**(s.to_dict() or {}), 'uid': s.id} for s in snaps],
+            key=lambda r: r.get('created_at', ''),
+            reverse=True,
+        )
+        return {
+            'requests': requests,
+            'eligible_excess_amount': eligible_paise / 100,
+            'source_type': source_type,
+            'accounting_effect': effect,
+        }
+
+    return jsonify(load(db().transaction()))
+
+
+@order_amendments_bp.post('/orders/<anchor>/excess-credit-requests')
+@require_role('customer', 'vendor', 'service')
+def create_excess_credit_request(anchor):
+    anchor = _identifier(anchor, 'order_id')
+    payload = _payload()
+    reason = _text(payload.get('reason'), 'reason', 1000) or ''
+    raw_key = request.headers.get('Idempotency-Key') or payload.get('idempotency_key')
+    key = _text(raw_key, 'idempotency_key', 128) or ''
+
+    @firestore.transactional
+    def create_req(tx):
+        ctx = _load_group(tx, anchor)
+        if g.user_id != ctx['customer_id']:
+            raise KhataError('Only the order customer can submit an excess credit request', 403)
+        eligible_paise, _, _, source_type = _eligible_excess_credit(tx, ctx)
+        if eligible_paise <= 0:
+            raise KhataError('No eligible excess credit available for this order', 409)
+        existing_snaps = list(tx.get(col(EXCESS_CREDIT_REQUESTS).where(filter=FieldFilter('batch_id', '==', ctx['batch_id']))))
+        for s in existing_snaps:
+            row = s.to_dict() or {}
+            if key and row.get('idempotency_key') == key:
+                return {**row, 'uid': s.id}, None, 200
+            if row.get('status') == 'pending':
+                raise KhataError('An excess credit request is already pending for this order', 409)
+        effect = _accounting_effect_preview(tx, ctx, eligible_paise)
+        req_seed = key or f"{ctx['batch_id']}:{eligible_paise}:{len(existing_snaps)}"
+        req_id = 'ecr_' + hashlib.sha256(f"{ctx['batch_id']}:{req_seed}".encode()).hexdigest()[:24]
+        req_ref = doc(EXCESS_CREDIT_REQUESTS, req_id)
+        prev = req_ref.get(transaction=tx)
+        if prev.exists:
+            return {**(prev.to_dict() or {}), 'uid': req_id}, None, 200
+        timestamp = now_iso()
+        order_ref = ctx['order'].get('order_reference') or ctx['anchor']
+        record = {
+            'anchor_order_id': ctx['anchor'],
+            'batch_id': ctx['batch_id'],
+            'order_reference': order_ref,
+            'vendor_id': ctx['vendor_id'],
+            'customer_id': ctx['customer_id'],
+            'vendor_name': ctx['order'].get('vendor_name'),
+            'customer_name': ctx['order'].get('customer_name'),
+            'amount': eligible_paise / 100,
+            'amount_paise': eligible_paise,
+            'source_type': source_type,
+            'accounting_effect': effect,
+            'reason': reason,
+            'status': 'pending',
+            'idempotency_key': key or req_id,
+            'created_at': timestamp,
+            'updated_at': timestamp,
+        }
+        tx.set(req_ref, record)
+        event = notification_data(
+            ctx['vendor_id'],
+            'excess_credit_request',
+            'Excess credit request',
+            f"Customer requested resolution of INR {eligible_paise / 100:.2f} excess credit on Order #{order_ref}.",
+            ctx['anchor'],
+        )
+        tx.set(col(NOTIFICATIONS).document(), event)
+        return {**record, 'uid': req_id}, event, 201
+
+    body, event, code = create_req(db().transaction())
+    if event:
+        deliver_push(event, lookup=doc)
+    return jsonify(body), code
+
+
+@order_amendments_bp.post('/excess-credit-requests/<request_id>/decision')
+@require_role('vendor')
+def decide_excess_credit_request(request_id):
+    request_id = _identifier(request_id, 'request_id')
+    payload = _payload()
+    decision = payload.get('decision')
+    if decision not in {'accepted', 'rejected'}:
+        raise KhataError("decision must be 'accepted' or 'rejected'")
+    reason = _text(payload.get('reason') or payload.get('decision_reason'), 'reason', 1000) or ''
+    req_ref = doc(EXCESS_CREDIT_REQUESTS, request_id)
+
+    @firestore.transactional
+    def decide(tx):
+        snap = req_ref.get(transaction=tx)
+        if not snap.exists:
+            raise KhataError('Excess credit request not found', 404)
+        req = snap.to_dict() or {}
+        if req.get('vendor_id') != g.user_id:
+            raise KhataError('This excess credit request belongs to another shop', 403)
+        if req.get('status') == decision:
+            return {**req, 'uid': request_id}, None
+        if req.get('status') != 'pending':
+            raise KhataError('This excess credit request has already been decided', 409)
+        timestamp = now_iso()
+        order_ref = req.get('order_reference') or req.get('anchor_order_id')
+
+        if decision == 'rejected':
+            changes = {
+                'status': 'rejected',
+                'decision_reason': reason,
+                'decided_by': g.user_id,
+                'decided_at': timestamp,
+                'updated_at': timestamp,
+            }
+            tx.update(req_ref, changes)
+            event = notification_data(
+                req['customer_id'],
+                'excess_credit_decision',
+                'Excess credit request declined',
+                f"Your excess credit request for Order #{order_ref} was declined."
+                + (f" Reason: {reason}" if reason else ""),
+                req['anchor_order_id'],
+            )
+            tx.set(col(NOTIFICATIONS).document(), event)
+            return {**req, **changes, 'uid': request_id}, event
+
+        # decision == 'accepted'
+        ctx = _load_group(tx, req['anchor_order_id'])
+        eligible_paise, pending_manual_snaps, settled_paise, _ = _eligible_excess_credit(tx, ctx)
+        req_paise = (
+            int(req['amount_paise'])
+            if isinstance(req.get('amount_paise'), int)
+            else _money_paise(req.get('amount', 0), allow_zero=False)
+        )
+        if eligible_paise < req_paise:
+            raise KhataError('Eligible excess credit has changed; refresh and review', 409)
+
+        ledger_ref, ledger_data, ledger_exists = lookup_ledger_txn(tx, ctx['vendor_id'], ctx['customer_id'])
+        ledger_bal = _money_paise((ledger_data or {}).get('balance', 0), allow_zero=True) if ledger_exists else 0
+        khata_offset = 0
+        txn_ref = None
+        create_khata_txn = False
+        if ledger_exists and (ledger_data or {}).get('status') in {None, 'active'} and ledger_bal > 0:
+            khata_offset = min(ledger_bal, req_paise)
+            txn_ref = doc(KHATA_TRANSACTIONS, f'excess_credit_{request_id}')
+            if not txn_ref.get(transaction=tx).exists:
+                create_khata_txn = True
+
+        manual_settled = req_paise - khata_offset
+        if khata_offset > 0 and create_khata_txn:
+            new_bal = ledger_bal - khata_offset
+            tx.update(ledger_ref, {'balance': new_bal / 100, 'updated_at': timestamp})
+            tx.create(txn_ref, {
+                'ledger_id': ledger_ref.id,
+                'vendor_id': ctx['vendor_id'],
+                'customer_id': ctx['customer_id'],
+                'type': 'debit',
+                'amount': khata_offset / 100,
+                'order_id': ctx['anchor'],
+                'order_reference': order_ref,
+                'excess_credit_request_id': request_id,
+                'description': f'Excess credit applied from Order #{order_ref}',
+                'payment_method': 'khata',
+                'status': 'confirmed',
+                'recorded_by': g.user_id,
+                'created_at': timestamp,
+                'previous_balance': ledger_bal / 100,
+                'new_balance': new_bal / 100,
+            })
+
+        ref_code = f'EXCESS-{request_id[:8].upper()}'
+        for a_snap in pending_manual_snaps:
+            tx.update(a_snap.reference, {
+                'cash_refund_status': 'completed',
+                'cash_refund_reference': ref_code,
+                'cash_refunded_by': g.user_id,
+                'cash_refunded_at': timestamp,
+                'updated_at': timestamp,
+            })
+
+        tx.set(ctx['batch_ref'], {
+            'excess_credit_settled_paise': settled_paise + req_paise,
+            'updated_at': timestamp,
+        }, merge=True)
+
+        summary_parts = []
+        if khata_offset > 0:
+            summary_parts.append(f'INR {khata_offset / 100:.2f} applied to Khata balance')
+        if manual_settled > 0:
+            summary_parts.append(f'INR {manual_settled / 100:.2f} confirmed as manual shop settlement ({ref_code})')
+        summary = '; '.join(summary_parts) or f'Settled ({ref_code})'
+
+        changes = {
+            'status': 'accepted',
+            'decision_reason': reason,
+            'decided_by': g.user_id,
+            'decided_at': timestamp,
+            'updated_at': timestamp,
+            'khata_applied_amount': khata_offset / 100,
+            'manual_settled_amount': manual_settled / 100,
+            'khata_transaction_id': txn_ref.id if khata_offset > 0 else None,
+            'settlement_reference': ref_code,
+            'accounting_summary': summary,
+        }
+        tx.update(req_ref, changes)
+        event = notification_data(
+            req['customer_id'],
+            'excess_credit_decision',
+            'Excess credit request accepted',
+            f'Order #{order_ref}: {summary}.',
+            req['anchor_order_id'],
+        )
+        tx.set(col(NOTIFICATIONS).document(), event)
+        return {**req, **changes, 'uid': request_id}, event
+
+    body, event = decide(db().transaction())
+    if event:
+        deliver_push(event, lookup=doc)
+    return jsonify(body)
