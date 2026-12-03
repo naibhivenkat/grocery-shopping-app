@@ -81,8 +81,10 @@ def _load_group(tx, anchor):
 def _ensure_actor(tx, ctx, owner):
     if g.user_id != ctx[owner + '_id']:
         raise KhataError('This order belongs to another account', 403)
-    is_khata = ctx['order'].get('payment_method') in {'khata', 'credit'}
-    _parties_txn(tx, ctx['vendor_id'], ctx['customer_id'], allow_same_party=not is_khata)
+    # Self-orders are supported by the existing Khata payment/ledger flow.
+    # Keep ownership validation above, but do not reject a valid self-order
+    # merely because the vendor and customer account IDs are the same.
+    _parties_txn(tx, ctx['vendor_id'], ctx['customer_id'], allow_same_party=True)
 
 
 def guard_order_mutation(tx, order, *, lookup=None):
