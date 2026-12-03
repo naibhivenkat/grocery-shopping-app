@@ -1280,6 +1280,32 @@ def list_khata_order_requests():
         item = to_dict(d)
         if status_filter and item.get("status") != status_filter:
             continue
+        # The request row intentionally stores IDs and totals only. Enrich it
+        # with a vendor-safe line summary so the owner can review what is being
+        # approved without exposing unrelated order/customer fields.
+        order_summaries = []
+        order_ids = item.get("order_ids") if isinstance(item.get("order_ids"), list) else []
+        for order_id in order_ids:
+            if not isinstance(order_id, str) or not order_id or "/" in order_id:
+                continue
+            order_snap = doc(CUSTOMER_ORDERS, order_id).get()
+            if not order_snap.exists:
+                continue
+            order = order_snap.to_dict() or {}
+            if (
+                order.get("vendor_id") != g.user_id
+                or order.get("khata_request_id") != item.get("request_id")
+            ):
+                continue
+            order_summaries.append({
+                "id": order_id,
+                "item_name": order.get("item_name") or "Product",
+                "item_description": order.get("item_description") or "",
+                "quantity": order.get("quantity", 1),
+                "quantity_label": quantity_label(order.get("quantity", 1), order),
+                "total_price": order.get("total_price", 0),
+            })
+        item["orders"] = order_summaries
         items.append(item)
     items.sort(key=lambda item: item.get("created_at") or "", reverse=True)
     return jsonify(items)

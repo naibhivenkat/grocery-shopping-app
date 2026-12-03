@@ -59,6 +59,10 @@ class KhataApprovalWorkflowTests(unittest.TestCase):
         self.assertEqual(reqs.status_code, 200)
         self.assertEqual(len(reqs.json), 1)
         self.assertEqual(reqs.json[0]["request_id"], req_id)
+        self.assertEqual(len(reqs.json[0]["orders"]), 1)
+        self.assertEqual(reqs.json[0]["orders"][0]["item_name"], "Rice")
+        self.assertEqual(reqs.json[0]["orders"][0]["quantity_label"], "2 piece")
+        self.assertEqual(reqs.json[0]["orders"][0]["total_price"], 24.7)
 
         # Unauthorized vendor cannot accept
         self.assertEqual(
@@ -283,6 +287,51 @@ class KhataApprovalWorkflowTests(unittest.TestCase):
         self.assertEqual(rej.status_code, 200)
         self.assertEqual(self.store.data[(storage.KHATA_LEDGERS, "legacy")]["credit_limit"], 80.0)
         self.assertEqual(self.store.data[(storage.KHATA_LEDGERS, "legacy")]["balance"], 74.7)
+
+    def test_concurrent_limit_accept_and_reject_only_apply_one_decision(self):
+        self.ledger(balance=20.0)
+        limit_response = self.client.put(
+            "/khata/ledgers/legacy/limit",
+            json={"credit_limit": 100.0},
+            headers={"Authorization": "Bearer vendor"},
+        )
+        self.assertEqual(limit_response.status_code, 200, limit_response.json)
+
+        request_response = self.post(
+            "/khata/ledgers/legacy/limit-requests",
+            {"requested_additional_amount": 40.0, "reason": "Temporary higher monthly spend"},
+            user="customer",
+            key="limit-race-request",
+        )
+        self.assertEqual(request_response.status_code, 201, request_response.json)
+        request_id = request_response.json["uid"]
+
+        def decide(decision):
+            payload = {"decision": decision}
+            if decision == "accepted":
+                payload["approved_additional_amount"] = 25.0
+            with self.app.test_client() as client:
+                return client.post(
+                    f"/vendors/khata/limit-requests/{request_id}/decision",
+                    json=payload,
+                    headers={"Authorization": "Bearer vendor"},
+                ).status_code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            statuses = sorted(pool.map(decide, ("accepted", "rejected")))
+
+        self.assertEqual(statuses, [200, 409])
+        ledger = self.store.data[(storage.KHATA_LEDGERS, "legacy")]
+        self.assertEqual(ledger["balance"], 20.0)
+        requests = [row for row in self.values("khata_limit_requests") if row.get("request_id") == request_id]
+        self.assertEqual(len(requests), 1)
+        self.assertIn(requests[0]["status"], {"accepted", "rejected"})
+        expected_limit = 125.0 if requests[0]["status"] == "accepted" else 100.0
+        self.assertEqual(ledger["credit_limit"], expected_limit)
+        self.assertEqual(
+            requests[0].get("approved_additional_amount", 0.0),
+            25.0 if requests[0]["status"] == "accepted" else 0.0,
+        )
 
     def test_existing_cash_order_and_settlement_remain_intact(self):
         self.ledger(balance=50.0)
