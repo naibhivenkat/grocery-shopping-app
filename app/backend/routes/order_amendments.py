@@ -56,13 +56,15 @@ def _load_group(tx, anchor):
     if not snapshot.exists:
         raise KhataError('Order not found', 404)
     order = snapshot.to_dict() or {}
+    vendor_id = order.get('vendor_id') or order.get('shop_id')
     batch_id = order.get('batch_id')
     rows = list(tx.get(col(CUSTOMER_ORDERS).where(filter=FieldFilter('batch_id', '==', batch_id)))) if batch_id else [snapshot]
     if not rows or len(rows) > 1000:
         raise KhataError('Order group requires reconciliation', 409)
     for row in rows:
         data = row.to_dict() or {}
-        if (data.get('customer_id'), data.get('vendor_id')) != (order.get('customer_id'), order.get('vendor_id')):
+        row_vendor_id = data.get('vendor_id') or data.get('shop_id')
+        if (data.get('customer_id'), row_vendor_id) != (order.get('customer_id'), vendor_id):
             raise KhataError('Order group contains inconsistent parties', 409)
     batch_ref = doc('order_batches', batch_id or 'single_' + anchor)
     batch_snap = batch_ref.get(transaction=tx)
@@ -75,7 +77,7 @@ def _load_group(tx, anchor):
         raise KhataError('Order revisions require reconciliation', 409)
     return {'anchor': anchor, 'order': order, 'rows': rows, 'active': active, 'batch': batch,
             'batch_ref': batch_ref, 'batch_id': batch_ref.id, 'revision': revision,
-            'customer_id': order.get('customer_id'), 'vendor_id': order.get('vendor_id')}
+            'customer_id': order.get('customer_id'), 'vendor_id': vendor_id}
 
 
 def _ensure_actor(tx, ctx, owner):
@@ -531,6 +533,8 @@ def _create_proposal(anchor, *, requested_by, kind, allow_price_edit, reserve_st
             raise KhataError('Order changed; refresh its pricing revision', 409)
         if not ctx['active'] or any((row.to_dict() or {}).get('status') not in ACTIVE for row in ctx['active']):
             raise KhataError('Only orders before delivery may be modified', 409)
+        if any((row.to_dict() or {}).get('khata_approval_status') in {'pending', 'rejected'} for row in ctx['active']):
+            raise KhataError('Khata order request must be approved by the vendor before modifying items', 409)
         if any((row.to_dict() or {}).get('refund_status') for row in ctx['active']):
             raise KhataError('Resolve the existing cancellation refund first', 409)
         original_lines = _current_lines(ctx)
@@ -618,7 +622,8 @@ def amendment_context(anchor):
     if not snap.exists:
         raise KhataError('Order not found', 404)
     order = snap.to_dict() or {}
-    if g.user_id not in {order.get('vendor_id'), order.get('customer_id')}:
+    vendor_id = order.get('vendor_id') or order.get('shop_id')
+    if g.user_id not in {vendor_id, order.get('customer_id')}:
         raise KhataError('This order belongs to another account', 403)
     batch_id = order.get('batch_id')
     rows = list(col(CUSTOMER_ORDERS).where(filter=FieldFilter('batch_id', '==', batch_id)).stream()) if batch_id else [snap]
@@ -653,7 +658,7 @@ def amendment_context(anchor):
             'unit_price': data.get('item_selling_price', data.get('item_unit_price')),
         })
     catalog_items = []
-    for p_snap in col(SHOP_ITEMS).where(filter=FieldFilter('vendor_id', '==', order.get('vendor_id'))).stream():
+    for p_snap in col(SHOP_ITEMS).where(filter=FieldFilter('vendor_id', '==', vendor_id)).stream():
         p = p_snap.to_dict() or {}
         if p.get('is_available') is False or p.get('disabled_by_admin') is True:
             continue
@@ -675,7 +680,7 @@ def amendment_context(anchor):
     return jsonify({
         'anchor_order_id': anchor,
         'revision': int(batch.get('pricing_revision', 0)),
-        'vendor_id': order.get('vendor_id'),
+        'vendor_id': vendor_id,
         'items': items_ctx,
         'catalog_items': catalog_items,
     })
@@ -719,7 +724,8 @@ def cleanup_expired(anchor):
     if not snapshot.exists:
         return
     order = snapshot.to_dict() or {}
-    if g.user_id not in {order.get('vendor_id'), order.get('customer_id')}:
+    vendor_id = order.get('vendor_id') or order.get('shop_id')
+    if g.user_id not in {vendor_id, order.get('customer_id')}:
         raise KhataError('This order belongs to another account', 403)
     batch = doc('order_batches', order.get('batch_id') or 'single_' + anchor).get()
     identifier = (batch.to_dict() or {}).get('active_amendment_id')
@@ -737,12 +743,13 @@ def history(anchor):
     if not snap.exists:
         raise KhataError('Order not found', 404)
     order = snap.to_dict() or {}
-    if g.user_id not in {order.get('vendor_id'), order.get('customer_id')}:
+    vendor_id = order.get('vendor_id') or order.get('shop_id')
+    if g.user_id not in {vendor_id, order.get('customer_id')}:
         raise KhataError('This order belongs to another account', 403)
     cleanup_expired(anchor)
     batch_id = order.get('batch_id') or 'single_' + anchor
     result = [to_dict(row) for row in col(AMENDMENTS).where(filter=FieldFilter('batch_id', '==', batch_id)).stream()]
-    if any((row.get('vendor_id'), row.get('customer_id')) != (order.get('vendor_id'), order.get('customer_id')) for row in result):
+    if any(((row.get('vendor_id') or row.get('shop_id')), row.get('customer_id')) != (vendor_id, order.get('customer_id')) for row in result):
         raise KhataError('Amendment parties require reconciliation', 409)
     result.sort(key=lambda row: row.get('created_at', ''), reverse=True)
     return jsonify(result)

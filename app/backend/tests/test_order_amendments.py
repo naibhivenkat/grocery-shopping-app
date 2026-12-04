@@ -1237,3 +1237,107 @@ class AmendmentTests(unittest.TestCase):
         self.assertEqual(listed.status_code, 200)
         self.assertEqual(listed.json['eligible_excess_amount'], 0.0)
         self.assertEqual(listed.json['requests'][0]['status'], 'accepted')
+
+    def test_customer_add_items_and_khata_owner_isolation_matrix(self):
+        self.ledger(balance=0)
+        self.store.data[(storage.USERS, 'other_customer')] = {'role': 'customer', 'full_name': 'Other'}
+        self.store.data[(storage.USERS, 'other_vendor')] = {'role': 'vendor', 'shop_name': 'Other Shop'}
+        self.store.data[(storage.KHATA_LEDGERS, 'other_ledger')] = {
+            'vendor_id': 'other_vendor', 'customer_id': 'customer', 'balance': 0.0, 'status': 'active',
+        }
+        self.store.data[(storage.SHOP_ITEMS, 'apple')] = {
+            'vendor_id': 'vendor', 'price': 20.0, 'stock_quantity': 5, 'name': 'Apple',
+            'selling_unit': 'piece', 'pricing_quantity': 1, 'stock_unit': 'piece', 'is_available': True,
+        }
+
+        # 1. Pending Khata order request cannot be amended before vendor approves
+        kh_res = self.post('/orders', {'item_id': 'rice', 'quantity': 1, 'payment_method': 'khata'}, user='customer')
+        self.assertEqual(kh_res.status_code, 201)
+        kh_oid = kh_res.json['order_id']
+        pending_req = self.post(f'/orders/{kh_oid}/amendment-requests', {
+            'revision': 0,
+            'kind': 'customer_add_items_request',
+            'lines': [{'item_id': 'rice', 'quantity': 1}, {'item_id': 'apple', 'quantity': 1, 'quantity_unit': 'piece'}],
+        }, user='customer', key='pend-kh-add-1')
+        self.assertEqual(pending_req.status_code, 409)
+
+        # 2. Vendor accepts Khata order -> customer can now request additional items
+        self.assertEqual(
+            self.post(f"/vendors/khata/order-requests/{kh_res.json['khata_request_id']}/decision", {'decision': 'accepted'}, user='vendor').status_code,
+            200,
+        )
+        # Other customer and other vendor are rejected (403)
+        self.assertEqual(self.post(f'/orders/{kh_oid}/amendment-requests', {
+            'revision': 0, 'kind': 'customer_add_items_request',
+            'lines': [{'item_id': 'rice', 'quantity': 1}, {'item_id': 'apple', 'quantity': 1, 'quantity_unit': 'piece'}],
+        }, user='other_customer', key='other-cust-1').status_code, 403)
+        self.assertEqual(self.post(f'/vendors/orders/{kh_oid}/amendments', {
+            'revision': 0, 'lines': [{'item_id': 'rice', 'quantity': 2}],
+        }, user='other_vendor', key='other-vend-1').status_code, 403)
+
+        # Insufficient stock rejected safely (409)
+        self.assertEqual(self.post(f'/orders/{kh_oid}/amendment-requests', {
+            'revision': 0, 'kind': 'customer_add_items_request',
+            'lines': [{'item_id': 'rice', 'quantity': 1}, {'item_id': 'apple', 'quantity': 99, 'quantity_unit': 'piece'}],
+        }, user='customer', key='low-stk-1').status_code, 409)
+
+        # Valid additional-item request + idempotent retry + vendor accept
+        add_req = self.post(f'/orders/{kh_oid}/amendment-requests', {
+            'revision': 0, 'kind': 'customer_add_items_request',
+            'lines': [{'item_id': 'rice', 'quantity': 1}, {'item_id': 'apple', 'quantity': 2, 'quantity_unit': 'piece'}],
+        }, user='customer', key='valid-kh-add-1')
+        self.assertEqual(add_req.status_code, 201, add_req.json)
+        add_dup = self.post(f'/orders/{kh_oid}/amendment-requests', {
+            'revision': 0, 'kind': 'customer_add_items_request',
+            'lines': [{'item_id': 'rice', 'quantity': 1}, {'item_id': 'apple', 'quantity': 2, 'quantity_unit': 'piece'}],
+        }, user='customer', key='valid-kh-add-1')
+        self.assertEqual(add_dup.status_code, 200)
+        self.assertEqual(add_dup.json['uid'], add_req.json['uid'])
+        dec = self.post(f"/order-amendments/{add_req.json['uid']}/decision", {'decision': 'accepted', 'revision': 0}, user='vendor')
+        self.assertEqual(dec.status_code, 200, dec.json)
+        self.assertEqual(self.store.data[(storage.KHATA_LEDGERS, 'legacy')]['balance'], 52.35)
+        self.assertEqual(self.store.data[(storage.SHOP_ITEMS, 'apple')]['stock_quantity'], 3)
+
+        # 3. Cross-shop ledger access on order is rejected (409)
+        cs_res = self.post('/orders', {'item_id': 'rice', 'quantity': 1, 'payment_method': 'khata'}, user='customer')
+        self.assertEqual(cs_res.status_code, 201)
+        cs_oid = cs_res.json['order_id']
+        self.assertEqual(
+            self.post(f"/vendors/khata/order-requests/{cs_res.json['khata_request_id']}/decision", {'decision': 'accepted'}, user='vendor').status_code,
+            200,
+        )
+        self.store.data[(storage.CUSTOMER_ORDERS, cs_oid)]['khata_ledger_id'] = 'other_ledger'
+        self.assertEqual(self.post(f'/orders/{cs_oid}/amendment-requests', {
+            'revision': 0, 'kind': 'customer_add_items_request',
+            'lines': [{'item_id': 'rice', 'quantity': 1}, {'item_id': 'apple', 'quantity': 1, 'quantity_unit': 'piece'}],
+        }, user='customer', key='cross-shop-1').status_code, 409)
+
+        # 4. Legacy order schema using shop_id instead of vendor_id works for distinct parties & rejects self-Khata (404)
+        leg_res = self.post('/orders', {'item_id': 'rice', 'quantity': 1, 'payment_method': 'cash'}, user='customer')
+        self.assertEqual(leg_res.status_code, 201)
+        leg_oid = leg_res.json['order_id']
+        self.store.data[(storage.CUSTOMER_ORDERS, leg_oid)].pop('vendor_id', None)
+        self.store.data[(storage.CUSTOMER_ORDERS, leg_oid)]['shop_id'] = 'vendor'
+        ctx_leg = self.client.get(f'/orders/{leg_oid}/amendment-context', headers={'Authorization': 'Bearer customer'})
+        self.assertEqual(ctx_leg.status_code, 200, ctx_leg.json)
+        self.assertEqual(ctx_leg.json['vendor_id'], 'vendor')
+        leg_req = self.post(f'/orders/{leg_oid}/amendment-requests', {
+            'revision': 0, 'kind': 'customer_add_items_request',
+            'lines': [{'item_id': 'rice', 'quantity': 1}, {'item_id': 'apple', 'quantity': 1, 'quantity_unit': 'piece'}],
+        }, user='customer', key='legacy-shop-1')
+        self.assertEqual(leg_req.status_code, 201, leg_req.json)
+        leg_hist = self.client.get(f'/orders/{leg_oid}/amendments', headers={'Authorization': 'Bearer customer'})
+        self.assertEqual(leg_hist.status_code, 200, leg_hist.json)
+        self.assertEqual(len(leg_hist.json), 1)
+
+    def test_self_khata_order_amendment_rejected_404(self):
+        self.store.data[(storage.CUSTOMER_ORDERS, 'self_khata_ord')] = {
+            'customer_id': 'vendor', 'vendor_id': 'vendor', 'item_id': 'rice', 'quantity': 1,
+            'total_price': 12.35, 'payment_method': 'khata', 'status': 'confirmed', 'pricing_revision': 0,
+        }
+        resp = self.post('/orders/self_khata_ord/amendment-requests', {
+            'revision': 0, 'kind': 'customer_quantity_request',
+            'lines': [{'item_id': 'rice', 'quantity': 2}],
+        }, user='vendor', key='self-kh-404-1')
+        self.assertEqual(resp.status_code, 404)
+        self.assertEqual(resp.json['detail'], 'A customer ledger requires a different shop owner')
