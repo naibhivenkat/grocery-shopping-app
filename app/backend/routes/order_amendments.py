@@ -1049,11 +1049,15 @@ def retry_refund(identifier):
 @require_role('vendor')
 def confirm_manual_refund(identifier):
     payload = _payload()
-    if set(payload) != {'reference'}:
+    if set(payload) - {'reference', 'payment_method'} or 'reference' not in payload:
         raise KhataError('A repayment reference is required')
     reference = _text(payload.get('reference'), 'reference', 200)
     if not reference:
         raise KhataError('Record the actual repayment reference')
+    repay_method = (payload.get('payment_method') or 'cash')
+    if not isinstance(repay_method, str) or repay_method.strip().lower() not in {'cash', 'upi', 'khata'}:
+        raise KhataError('Unsupported repayment method')
+    repay_method = repay_method.strip().lower()
     ref = doc(AMENDMENTS, _identifier(identifier, 'amendment_id'))
 
     @firestore.transactional
@@ -1069,15 +1073,75 @@ def confirm_manual_refund(identifier):
             return {**proposal, 'uid': identifier}, None
         if proposal.get('status') != 'applied' or current_status not in {'pending', 'contested'}:
             raise KhataError('No manual repayment is pending', 409)
+        ecr_snaps = list(tx.get(col(EXCESS_CREDIT_REQUESTS).where(filter=FieldFilter('batch_id', '==', ctx['batch_id']))))
         timestamp = now_iso()
         changes = {
             'cash_refund_status': 'awaiting_customer_confirmation',
             'cash_refund_reference': reference,
+            'cash_refund_method': repay_method,
             'cash_refunded_by': g.user_id,
             'cash_refunded_at': timestamp,
             'updated_at': timestamp,
         }
         tx.update(ref, changes)
+        amount_paise = _money_paise(proposal.get('cash_refund_amount', 0), allow_zero=True)
+        order_ref = ctx['order'].get('order_reference') or ctx['anchor']
+        audit_entry = {
+            'action': 'vendor_recorded_repayment',
+            'actor_id': g.user_id,
+            'actor_role': 'vendor',
+            'repayment_status': 'awaiting_customer_confirmation',
+            'reference': reference,
+            'payment_method': repay_method,
+            'at': timestamp,
+        }
+        if ecr_snaps:
+            ecr_snap = ecr_snaps[0]
+            ecr_data = ecr_snap.to_dict() or {}
+            trail = list(ecr_data.get('audit_trail') or [])
+            trail.append(audit_entry)
+            tx.update(ecr_snap.reference, {
+                'status': 'accepted',
+                'repayment_status': 'awaiting_customer_confirmation',
+                'amendment_id': identifier,
+                'repayment_method': repay_method,
+                'cash_refund_reference': reference,
+                'settlement_reference': reference,
+                'recorded_by': g.user_id,
+                'recorded_at': timestamp,
+                'manual_settled_amount': amount_paise / 100,
+                'audit_trail': trail,
+                'updated_at': timestamp,
+            })
+        else:
+            ecr_id = 'ecr_' + hashlib.sha256(f"{ctx['batch_id']}:canonical".encode()).hexdigest()[:24]
+            tx.set(doc(EXCESS_CREDIT_REQUESTS, ecr_id), {
+                'anchor_order_id': ctx['anchor'],
+                'batch_id': ctx['batch_id'],
+                'amendment_id': identifier,
+                'order_reference': order_ref,
+                'vendor_id': ctx['vendor_id'],
+                'customer_id': ctx['customer_id'],
+                'vendor_name': ctx['order'].get('vendor_name'),
+                'customer_name': ctx['order'].get('customer_name'),
+                'amount': amount_paise / 100,
+                'amount_paise': amount_paise,
+                'source_type': 'khata_repayment' if ctx['order'].get('payment_method') in {'khata', 'credit'} else 'cash_overpayment',
+                'initiated_by': 'vendor',
+                'status': 'accepted',
+                'repayment_status': 'awaiting_customer_confirmation',
+                'repayment_method': repay_method,
+                'cash_refund_reference': reference,
+                'settlement_reference': reference,
+                'recorded_by': g.user_id,
+                'recorded_at': timestamp,
+                'manual_settled_amount': amount_paise / 100,
+                'reason': 'Vendor recorded repayment',
+                'audit_trail': [audit_entry],
+                'created_at': timestamp,
+                'updated_at': timestamp,
+            })
+
         event = _notice(
             tx,
             ctx['customer_id'],
@@ -1124,6 +1188,7 @@ def acknowledge_manual_refund(identifier):
         if proposal.get('status') != 'applied' or current_status != 'awaiting_customer_confirmation':
             raise KhataError('No repayment is awaiting customer confirmation', 409)
         timestamp = now_iso()
+        ecr_snaps = list(tx.get(col(EXCESS_CREDIT_REQUESTS).where(filter=FieldFilter('batch_id', '==', ctx['batch_id']))))
         if decision == 'accepted':
             changes = {
                 'cash_refund_status': 'completed',
@@ -1131,6 +1196,12 @@ def acknowledge_manual_refund(identifier):
                 'cash_refund_acknowledged_at': timestamp,
                 'updated_at': timestamp,
             }
+            amount_paise = _money_paise(proposal.get('cash_refund_amount', 0), allow_zero=True)
+            settled_paise = _money_paise(ctx['batch'].get('excess_credit_settled_paise', 0), allow_zero=True)
+            tx.set(ctx['batch_ref'], {
+                'excess_credit_settled_paise': settled_paise + amount_paise,
+                'updated_at': timestamp,
+            }, merge=True)
             event = _notice(
                 tx,
                 ctx['vendor_id'],
@@ -1139,6 +1210,19 @@ def acknowledge_manual_refund(identifier):
                 identifier,
                 ctx['anchor'],
             )
+            audit_entry = {
+                'action': 'customer_confirmed_repayment',
+                'actor_id': g.user_id,
+                'actor_role': 'customer',
+                'repayment_status': 'completed',
+                'at': timestamp,
+            }
+            ecr_updates = {
+                'repayment_status': 'completed',
+                'acknowledged_by': g.user_id,
+                'acknowledged_at': timestamp,
+                'updated_at': timestamp,
+            }
         else:
             changes = {
                 'cash_refund_status': 'contested',
@@ -1155,7 +1239,27 @@ def acknowledge_manual_refund(identifier):
                 identifier,
                 ctx['anchor'],
             )
+            audit_entry = {
+                'action': 'customer_contested_repayment',
+                'actor_id': g.user_id,
+                'actor_role': 'customer',
+                'repayment_status': 'contested',
+                'reason': reason,
+                'at': timestamp,
+            }
+            ecr_updates = {
+                'repayment_status': 'contested',
+                'contest_reason': reason,
+                'contested_by': g.user_id,
+                'contested_at': timestamp,
+                'updated_at': timestamp,
+            }
         tx.update(ref, changes)
+        for ecr_snap in ecr_snaps:
+            ecr_data = ecr_snap.to_dict() or {}
+            trail = list(ecr_data.get('audit_trail') or [])
+            trail.append(audit_entry)
+            tx.update(ecr_snap.reference, {**ecr_updates, 'audit_trail': trail})
         return {**proposal, **changes, 'uid': identifier}, event
 
     body, event = acknowledge(db().transaction())
@@ -1297,16 +1401,51 @@ def list_excess_credit_requests(anchor):
         ctx = _load_group(tx, anchor)
         if g.user_id not in {ctx['customer_id'], ctx['vendor_id']}:
             raise KhataError('This order belongs to another account', 403)
-        eligible_paise, _, _, source_type = _eligible_excess_credit(tx, ctx)
+        eligible_paise, pending_manual_snaps, _, source_type = _eligible_excess_credit(tx, ctx)
         effect = _accounting_effect_preview(tx, ctx, eligible_paise) if eligible_paise > 0 else ''
         snaps = list(tx.get(col(EXCESS_CREDIT_REQUESTS).where(filter=FieldFilter('batch_id', '==', ctx['batch_id']))))
         requests = sorted(
             [{**(s.to_dict() or {}), 'uid': s.id} for s in snaps],
-            key=lambda r: r.get('created_at', ''),
+            key=lambda r: r.get('updated_at') or r.get('created_at', ''),
             reverse=True,
         )
+        amendment_snaps = list(tx.get(col(AMENDMENTS).where(filter=FieldFilter('batch_id', '==', ctx['batch_id']))))
+        manual_amendment = next(
+            (
+                {**(a.to_dict() or {}), 'uid': a.id}
+                for a in amendment_snaps
+                if (a.to_dict() or {}).get('status') == 'applied'
+                and (a.to_dict() or {}).get('cash_refund_status') not in {None, 'none'}
+                and _money_paise((a.to_dict() or {}).get('cash_refund_amount', 0), allow_zero=True) > 0
+            ),
+            None,
+        )
+        canonical = requests[0] if requests else None
+        if canonical is not None and manual_amendment is not None and not canonical.get('amendment_id'):
+            canonical = {**canonical, 'amendment_id': manual_amendment['uid']}
+        elif canonical is None and manual_amendment is not None:
+            canonical = {
+                'uid': None,
+                'anchor_order_id': ctx['anchor'],
+                'batch_id': ctx['batch_id'],
+                'amendment_id': manual_amendment['uid'],
+                'amount': manual_amendment.get('cash_refund_amount', 0),
+                'source_type': source_type,
+                'status': 'accepted',
+                'repayment_status': (
+                    'repayment_pending'
+                    if manual_amendment.get('cash_refund_status') == 'pending'
+                    else manual_amendment.get('cash_refund_status')
+                ),
+                'repayment_method': manual_amendment.get('cash_refund_method') or 'cash',
+                'cash_refund_reference': manual_amendment.get('cash_refund_reference'),
+                'contest_reason': manual_amendment.get('cash_refund_contest_reason'),
+                'recorded_by': manual_amendment.get('cash_refunded_by'),
+                'recorded_at': manual_amendment.get('cash_refunded_at'),
+            }
         return {
             'requests': requests,
+            'canonical_repayment': canonical,
             'eligible_excess_amount': eligible_paise / 100,
             'source_type': source_type,
             'accounting_effect': effect,
@@ -1329,44 +1468,83 @@ def create_excess_credit_request(anchor):
         ctx = _load_group(tx, anchor)
         if g.user_id != ctx['customer_id']:
             raise KhataError('Only the order customer can submit an excess credit request', 403)
-        eligible_paise, _, _, source_type = _eligible_excess_credit(tx, ctx)
+        eligible_paise, pending_manual_snaps, _, source_type = _eligible_excess_credit(tx, ctx)
         if eligible_paise <= 0:
             raise KhataError('No eligible excess credit available for this order', 409)
         existing_snaps = list(tx.get(col(EXCESS_CREDIT_REQUESTS).where(filter=FieldFilter('batch_id', '==', ctx['batch_id']))))
+        rejected_snap = None
         for s in existing_snaps:
             row = s.to_dict() or {}
             if key and row.get('idempotency_key') == key:
                 return {**row, 'uid': s.id}, None, 200
-            if row.get('status') == 'pending':
-                raise KhataError('An excess credit request is already pending for this order', 409)
+            rep_status = row.get('repayment_status') or row.get('status')
+            if row.get('status') == 'pending' or rep_status in {'customer_requested', 'repayment_pending', 'awaiting_customer_confirmation', 'completed'}:
+                raise KhataError('An excess credit request is already active for this order', 409)
+            if row.get('status') == 'rejected':
+                rejected_snap = s
         effect = _accounting_effect_preview(tx, ctx, eligible_paise)
-        req_seed = key or f"{ctx['batch_id']}:{eligible_paise}:{len(existing_snaps)}"
-        req_id = 'ecr_' + hashlib.sha256(f"{ctx['batch_id']}:{req_seed}".encode()).hexdigest()[:24]
-        req_ref = doc(EXCESS_CREDIT_REQUESTS, req_id)
-        prev = req_ref.get(transaction=tx)
-        if prev.exists:
-            return {**(prev.to_dict() or {}), 'uid': req_id}, None, 200
         timestamp = now_iso()
         order_ref = ctx['order'].get('order_reference') or ctx['anchor']
-        record = {
-            'anchor_order_id': ctx['anchor'],
-            'batch_id': ctx['batch_id'],
-            'order_reference': order_ref,
-            'vendor_id': ctx['vendor_id'],
-            'customer_id': ctx['customer_id'],
-            'vendor_name': ctx['order'].get('vendor_name'),
-            'customer_name': ctx['order'].get('customer_name'),
-            'amount': eligible_paise / 100,
-            'amount_paise': eligible_paise,
-            'source_type': source_type,
-            'accounting_effect': effect,
+        amendment_id = pending_manual_snaps[0].id if pending_manual_snaps else None
+        audit_entry = {
+            'action': 'customer_requested_repayment',
+            'actor_id': g.user_id,
+            'actor_role': 'customer',
+            'repayment_status': 'customer_requested',
             'reason': reason,
-            'status': 'pending',
-            'idempotency_key': key or req_id,
-            'created_at': timestamp,
-            'updated_at': timestamp,
+            'at': timestamp,
         }
-        tx.set(req_ref, record)
+        if rejected_snap is not None:
+            prev_row = rejected_snap.to_dict() or {}
+            trail = list(prev_row.get('audit_trail') or [])
+            trail.append(audit_entry)
+            changes = {
+                'amount': eligible_paise / 100,
+                'amount_paise': eligible_paise,
+                'amendment_id': amendment_id or prev_row.get('amendment_id'),
+                'source_type': source_type,
+                'accounting_effect': effect,
+                'reason': reason,
+                'status': 'pending',
+                'repayment_status': 'customer_requested',
+                'idempotency_key': key or rejected_snap.id,
+                'decision_reason': None,
+                'audit_trail': trail,
+                'updated_at': timestamp,
+            }
+            tx.update(rejected_snap.reference, changes)
+            req_id = rejected_snap.id
+            record = {**prev_row, **changes}
+        else:
+            req_seed = key or f"{ctx['batch_id']}:{eligible_paise}:{len(existing_snaps)}"
+            req_id = 'ecr_' + hashlib.sha256(f"{ctx['batch_id']}:{req_seed}".encode()).hexdigest()[:24]
+            req_ref = doc(EXCESS_CREDIT_REQUESTS, req_id)
+            prev = req_ref.get(transaction=tx)
+            if prev.exists:
+                return {**(prev.to_dict() or {}), 'uid': req_id}, None, 200
+            record = {
+                'anchor_order_id': ctx['anchor'],
+                'batch_id': ctx['batch_id'],
+                'amendment_id': amendment_id,
+                'order_reference': order_ref,
+                'vendor_id': ctx['vendor_id'],
+                'customer_id': ctx['customer_id'],
+                'vendor_name': ctx['order'].get('vendor_name'),
+                'customer_name': ctx['order'].get('customer_name'),
+                'amount': eligible_paise / 100,
+                'amount_paise': eligible_paise,
+                'source_type': source_type,
+                'accounting_effect': effect,
+                'initiated_by': 'customer',
+                'reason': reason,
+                'status': 'pending',
+                'repayment_status': 'customer_requested',
+                'idempotency_key': key or req_id,
+                'audit_trail': [audit_entry],
+                'created_at': timestamp,
+                'updated_at': timestamp,
+            }
+            tx.set(req_ref, record)
         event = notification_data(
             ctx['vendor_id'],
             'excess_credit_request',
@@ -1392,6 +1570,11 @@ def decide_excess_credit_request(request_id):
     if decision not in {'accepted', 'rejected'}:
         raise KhataError("decision must be 'accepted' or 'rejected'")
     reason = _text(payload.get('reason') or payload.get('decision_reason'), 'reason', 1000) or ''
+    immediate_ref = _text(payload.get('reference'), 'reference', 200) if payload.get('reference') is not None else ''
+    repay_method = (payload.get('payment_method') or 'cash')
+    if not isinstance(repay_method, str) or repay_method.strip().lower() not in {'cash', 'upi', 'khata'}:
+        raise KhataError('Unsupported repayment method')
+    repay_method = repay_method.strip().lower()
     req_ref = doc(EXCESS_CREDIT_REQUESTS, request_id)
 
     @firestore.transactional
@@ -1408,13 +1591,24 @@ def decide_excess_credit_request(request_id):
             raise KhataError('This excess credit request has already been decided', 409)
         timestamp = now_iso()
         order_ref = req.get('order_reference') or req.get('anchor_order_id')
+        trail = list(req.get('audit_trail') or [])
 
         if decision == 'rejected':
+            trail.append({
+                'action': 'vendor_rejected_request',
+                'actor_id': g.user_id,
+                'actor_role': 'vendor',
+                'repayment_status': 'rejected',
+                'reason': reason,
+                'at': timestamp,
+            })
             changes = {
                 'status': 'rejected',
+                'repayment_status': 'rejected',
                 'decision_reason': reason,
                 'decided_by': g.user_id,
                 'decided_at': timestamp,
+                'audit_trail': trail,
                 'updated_at': timestamp,
             }
             tx.update(req_ref, changes)
@@ -1473,45 +1667,89 @@ def decide_excess_credit_request(request_id):
                 'new_balance': new_bal / 100,
             })
 
-        ref_code = f'EXCESS-{request_id[:8].upper()}'
-        for a_snap in pending_manual_snaps:
-            tx.update(a_snap.reference, {
-                'cash_refund_status': 'completed',
-                'cash_refund_reference': ref_code,
-                'cash_refunded_by': g.user_id,
-                'cash_refunded_at': timestamp,
-                'updated_at': timestamp,
+        if manual_settled > 0 and immediate_ref:
+            rep_status = 'awaiting_customer_confirmation'
+            for a_snap in pending_manual_snaps:
+                tx.update(a_snap.reference, {
+                    'cash_refund_status': 'awaiting_customer_confirmation',
+                    'cash_refund_reference': immediate_ref,
+                    'cash_refund_method': repay_method,
+                    'cash_refunded_by': g.user_id,
+                    'cash_refunded_at': timestamp,
+                    'updated_at': timestamp,
+                })
+            settled_delta = khata_offset
+            trail.append({
+                'action': 'vendor_accepted_and_recorded_repayment',
+                'actor_id': g.user_id,
+                'actor_role': 'vendor',
+                'repayment_status': rep_status,
+                'reference': immediate_ref,
+                'payment_method': repay_method,
+                'at': timestamp,
+            })
+        elif manual_settled > 0:
+            rep_status = 'repayment_pending'
+            settled_delta = khata_offset
+            trail.append({
+                'action': 'vendor_accepted_request',
+                'actor_id': g.user_id,
+                'actor_role': 'vendor',
+                'repayment_status': rep_status,
+                'at': timestamp,
+            })
+        else:
+            rep_status = 'completed'
+            settled_delta = req_paise
+            trail.append({
+                'action': 'vendor_accepted_khata_offset',
+                'actor_id': g.user_id,
+                'actor_role': 'vendor',
+                'repayment_status': rep_status,
+                'at': timestamp,
             })
 
-        tx.set(ctx['batch_ref'], {
-            'excess_credit_settled_paise': settled_paise + req_paise,
-            'updated_at': timestamp,
-        }, merge=True)
+        if settled_delta > 0:
+            tx.set(ctx['batch_ref'], {
+                'excess_credit_settled_paise': settled_paise + settled_delta,
+                'updated_at': timestamp,
+            }, merge=True)
 
         summary_parts = []
         if khata_offset > 0:
             summary_parts.append(f'INR {khata_offset / 100:.2f} applied to Khata balance')
         if manual_settled > 0:
-            summary_parts.append(f'INR {manual_settled / 100:.2f} confirmed as manual shop settlement ({ref_code})')
-        summary = '; '.join(summary_parts) or f'Settled ({ref_code})'
+            if immediate_ref:
+                summary_parts.append(f'INR {manual_settled / 100:.2f} repayment recorded ({immediate_ref}); awaiting customer confirmation')
+            else:
+                summary_parts.append(f'INR {manual_settled / 100:.2f} approved for manual repayment')
+        summary = '; '.join(summary_parts) or 'Approved'
 
+        amendment_id = req.get('amendment_id') or (pending_manual_snaps[0].id if pending_manual_snaps else None)
         changes = {
             'status': 'accepted',
+            'repayment_status': rep_status,
+            'amendment_id': amendment_id,
             'decision_reason': reason,
             'decided_by': g.user_id,
             'decided_at': timestamp,
             'updated_at': timestamp,
             'khata_applied_amount': khata_offset / 100,
-            'manual_settled_amount': manual_settled / 100,
+            'manual_settled_amount': manual_settled / 100 if rep_status == 'completed' else 0.0,
             'khata_transaction_id': txn_ref.id if khata_offset > 0 else None,
-            'settlement_reference': ref_code,
+            'repayment_method': repay_method if manual_settled > 0 else 'khata',
+            'cash_refund_reference': immediate_ref if immediate_ref else None,
+            'settlement_reference': immediate_ref if immediate_ref else None,
+            'recorded_by': g.user_id if immediate_ref else None,
+            'recorded_at': timestamp if immediate_ref else None,
             'accounting_summary': summary,
+            'audit_trail': trail,
         }
         tx.update(req_ref, changes)
         event = notification_data(
             req['customer_id'],
             'excess_credit_decision',
-            'Excess credit request accepted',
+            'Repayment recorded — please confirm' if immediate_ref else 'Excess credit request accepted',
             f'Order #{order_ref}: {summary}.',
             req['anchor_order_id'],
         )

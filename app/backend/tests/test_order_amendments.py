@@ -1242,20 +1242,31 @@ class AmendmentTests(unittest.TestCase):
         ecr2 = self.post(f'/orders/{order_id}/excess-credit-requests', {'reason': 'Adjust now'}, user='customer', key='ecr-c-2')
         self.assertEqual(ecr2.status_code, 201, ecr2.json)
         req2_id = ecr2.json['uid']
-        acc = self.post(f'/excess-credit-requests/{req2_id}/decision', {'decision': 'accepted', 'reason': 'Settled at counter'}, user='vendor')
+        # Vendor accepts -> repayment_pending (not completed until paid & confirmed)
+        acc = self.post(f'/excess-credit-requests/{req2_id}/decision', {'decision': 'accepted', 'reason': 'Will repay at counter'}, user='vendor')
         self.assertEqual(acc.status_code, 200, acc.json)
         self.assertEqual(acc.json['status'], 'accepted')
+        self.assertEqual(acc.json['repayment_status'], 'repayment_pending')
 
         # Repeated accept is idempotent; reject after accept fails 409
         acc2 = self.post(f'/excess-credit-requests/{req2_id}/decision', {'decision': 'accepted'}, user='vendor')
         self.assertEqual(acc2.status_code, 200)
         self.assertEqual(self.post(f'/excess-credit-requests/{req2_id}/decision', {'decision': 'rejected'}, user='vendor').status_code, 409)
 
-        # Customer sees accepted status and 0 remaining eligible excess
+        # Vendor records repayment, customer confirms -> eligible excess becomes 0 and only 1 canonical record exists
+        rec = self.post(f'/order-amendments/{prop.json["uid"]}/cash-refund', {'reference': 'Counter cash 50'}, user='vendor')
+        self.assertEqual(rec.status_code, 200)
+        self.assertEqual(rec.json['cash_refund_status'], 'awaiting_customer_confirmation')
+        ack = self.post(f'/order-amendments/{prop.json["uid"]}/cash-refund/acknowledge', {'decision': 'accepted'}, user='customer')
+        self.assertEqual(ack.status_code, 200)
+        self.assertEqual(ack.json['cash_refund_status'], 'completed')
+
         listed = self.client.get(f'/orders/{order_id}/excess-credit-requests', headers={'Authorization': 'Bearer customer'})
         self.assertEqual(listed.status_code, 200)
         self.assertEqual(listed.json['eligible_excess_amount'], 0.0)
-        self.assertEqual(listed.json['requests'][0]['status'], 'accepted')
+        self.assertEqual(len(listed.json['requests']), 1)
+        self.assertEqual(listed.json['canonical_repayment']['status'], 'accepted')
+        self.assertEqual(listed.json['canonical_repayment']['repayment_status'], 'completed')
 
     def test_customer_add_items_and_khata_owner_isolation_matrix(self):
         self.ledger(balance=0)
@@ -1489,3 +1500,61 @@ class AmendmentTests(unittest.TestCase):
             self.post(f'/vendors/orders/{oid}/status-correction', {'status': 'pending', 'reason': 'test correction'}, user='other_vendor').status_code,
             403,
         )
+
+    def test_unified_repayment_paths_b_c_and_rejected_then_paid(self):
+        self.store.data[(storage.SHOP_ITEMS, 'apple')] = {
+            'vendor_id': 'vendor', 'price': 50.0, 'stock_quantity': 100, 'name': 'Apple',
+            'selling_unit': 'piece', 'pricing_quantity': 1, 'stock_unit': 'piece',
+        }
+
+        def setup_overpaid_order(tag):
+            res = self.post('/orders', {'item_id': 'apple', 'quantity': 2, 'quantity_unit': 'piece', 'payment_method': 'cash'}, user='customer')
+            self.assertEqual(res.status_code, 201)
+            oid = res.json['order_id']
+            self.assertEqual(self.post(f'/vendors/orders/{oid}/payment/confirm', user='vendor').status_code, 200)
+            prop = self.post(f'/vendors/orders/{oid}/amendments', {
+                'revision': 0, 'lines': [{'item_id': 'apple', 'quantity': 1, 'quantity_unit': 'piece'}],
+            }, user='vendor', key=f'u-prop-{tag}')
+            self.assertEqual(prop.status_code, 201)
+            self.assertEqual(self.post(f'/order-amendments/{prop.json["uid"]}/decision', {'decision': 'accepted', 'revision': 0}, user='customer').status_code, 200)
+            return oid, prop.json['uid']
+
+        # Path B: Vendor initiates repayment without any customer request
+        oid_b, amend_b = setup_overpaid_order('b')
+        rec_b = self.post(f'/order-amendments/{amend_b}/cash-refund', {'reference': 'Cash B-1', 'payment_method': 'cash'}, user='vendor')
+        self.assertEqual(rec_b.status_code, 200)
+        listed_b = self.client.get(f'/orders/{oid_b}/excess-credit-requests', headers={'Authorization': 'Bearer customer'})
+        self.assertEqual(len(listed_b.json['requests']), 1)
+        self.assertEqual(listed_b.json['canonical_repayment']['repayment_status'], 'awaiting_customer_confirmation')
+        self.assertEqual(listed_b.json['canonical_repayment']['initiated_by'], 'vendor')
+        ack_b = self.post(f'/order-amendments/{amend_b}/cash-refund/acknowledge', {'decision': 'accepted'}, user='customer')
+        self.assertEqual(ack_b.status_code, 200)
+        listed_b2 = self.client.get(f'/orders/{oid_b}/excess-credit-requests', headers={'Authorization': 'Bearer customer'})
+        self.assertEqual(listed_b2.json['canonical_repayment']['repayment_status'], 'completed')
+        self.assertEqual(listed_b2.json['eligible_excess_amount'], 0.0)
+
+        # Path C: Customer requests -> Vendor accepts and pays immediately
+        oid_c, amend_c = setup_overpaid_order('c')
+        ecr_c = self.post(f'/orders/{oid_c}/excess-credit-requests', {'reason': 'Refund via UPI'}, user='customer', key='ecr-path-c')
+        self.assertEqual(ecr_c.status_code, 201)
+        dec_c = self.post(f'/excess-credit-requests/{ecr_c.json["uid"]}/decision', {
+            'decision': 'accepted', 'reference': 'UPI-999', 'payment_method': 'upi',
+        }, user='vendor')
+        self.assertEqual(dec_c.status_code, 200, dec_c.json)
+        self.assertEqual(dec_c.json['repayment_status'], 'awaiting_customer_confirmation')
+        self.assertEqual(dec_c.json['repayment_method'], 'upi')
+        self.assertEqual(dec_c.json['cash_refund_reference'], 'UPI-999')
+        listed_c = self.client.get(f'/orders/{oid_c}/excess-credit-requests', headers={'Authorization': 'Bearer customer'})
+        self.assertEqual(len(listed_c.json['requests']), 1)
+        self.assertEqual(listed_c.json['canonical_repayment']['repayment_status'], 'awaiting_customer_confirmation')
+
+        # Screenshot scenario: Rejected customer request followed by vendor recording repayment updates SAME record (no duplicate)
+        oid_r, amend_r = setup_overpaid_order('r')
+        ecr_r = self.post(f'/orders/{oid_r}/excess-credit-requests', {'reason': 'Refund please'}, user='customer', key='ecr-path-r')
+        self.assertEqual(self.post(f'/excess-credit-requests/{ecr_r.json["uid"]}/decision', {'decision': 'rejected', 'reason': 'Will pay later'}, user='vendor').status_code, 200)
+        self.assertEqual(self.post(f'/order-amendments/{amend_r}/cash-refund', {'reference': 'Cash R-1'}, user='vendor').status_code, 200)
+        listed_r = self.client.get(f'/orders/{oid_r}/excess-credit-requests', headers={'Authorization': 'Bearer customer'})
+        self.assertEqual(len(listed_r.json['requests']), 1)
+        self.assertEqual(listed_r.json['canonical_repayment']['status'], 'accepted')
+        self.assertEqual(listed_r.json['canonical_repayment']['repayment_status'], 'awaiting_customer_confirmation')
+        self.assertEqual(len(listed_r.json['canonical_repayment']['audit_trail']), 3)
