@@ -1055,6 +1055,7 @@ def confirm_manual_refund(identifier):
     if not reference:
         raise KhataError('Record the actual repayment reference')
     ref = doc(AMENDMENTS, _identifier(identifier, 'amendment_id'))
+
     @firestore.transactional
     def confirm(tx):
         snap = ref.get(transaction=tx)
@@ -1063,16 +1064,101 @@ def confirm_manual_refund(identifier):
         proposal = snap.to_dict() or {}
         ctx = _load_group(tx, proposal['anchor_order_id'])
         _ensure_actor(tx, ctx, 'vendor')
-        if proposal.get('cash_refund_status') == 'completed':
+        current_status = proposal.get('cash_refund_status')
+        if current_status in {'awaiting_customer_confirmation', 'completed'}:
             return {**proposal, 'uid': identifier}, None
-        if proposal.get('status') != 'applied' or proposal.get('cash_refund_status') != 'pending':
+        if proposal.get('status') != 'applied' or current_status not in {'pending', 'contested'}:
             raise KhataError('No manual repayment is pending', 409)
-        changes = {'cash_refund_status': 'completed', 'cash_refund_reference': reference, 'cash_refunded_by': g.user_id,
-                   'cash_refunded_at': now_iso(), 'updated_at': now_iso()}
+        timestamp = now_iso()
+        changes = {
+            'cash_refund_status': 'awaiting_customer_confirmation',
+            'cash_refund_reference': reference,
+            'cash_refunded_by': g.user_id,
+            'cash_refunded_at': timestamp,
+            'updated_at': timestamp,
+        }
         tx.update(ref, changes)
-        event = _notice(tx, ctx['customer_id'], 'order_amendment_cash_refunded', 'Shop recorded your repayment', identifier, ctx['anchor'])
+        event = _notice(
+            tx,
+            ctx['customer_id'],
+            'order_amendment_cash_refunded',
+            'Shop recorded your repayment',
+            identifier,
+            ctx['anchor'],
+        )
         return {**proposal, **changes, 'uid': identifier}, event
+
     body, event = confirm(db().transaction())
+    deliver_push(event, lookup=doc)
+    return jsonify(body)
+
+
+@order_amendments_bp.post('/order-amendments/<identifier>/cash-refund/acknowledge')
+@require_auth
+def acknowledge_manual_refund(identifier):
+    payload = _payload()
+    if set(payload) - {'decision', 'reason'}:
+        raise KhataError('Supply decision and optional reason only')
+    decision = payload.get('decision')
+    if not isinstance(decision, str) or decision not in {'accepted', 'contested'}:
+        raise KhataError('Choose accepted or contested')
+    reason = _text(payload.get('reason'), 'reason', 300) if payload.get('reason') is not None else ''
+    if decision == 'contested' and len(reason) < 3:
+        raise KhataError('Provide a reason of at least 3 characters when contesting repayment')
+    ref = doc(AMENDMENTS, _identifier(identifier, 'amendment_id'))
+
+    @firestore.transactional
+    def acknowledge(tx):
+        snap = ref.get(transaction=tx)
+        if not snap.exists:
+            raise KhataError('Amendment not found', 404)
+        proposal = snap.to_dict() or {}
+        ctx = _load_group(tx, proposal['anchor_order_id'])
+        if g.user_id != ctx['customer_id']:
+            raise KhataError('Only the order customer can acknowledge repayment', 403)
+        current_status = proposal.get('cash_refund_status')
+        if decision == 'accepted' and current_status == 'completed':
+            return {**proposal, 'uid': identifier}, None
+        if decision == 'contested' and current_status == 'contested':
+            return {**proposal, 'uid': identifier}, None
+        if proposal.get('status') != 'applied' or current_status != 'awaiting_customer_confirmation':
+            raise KhataError('No repayment is awaiting customer confirmation', 409)
+        timestamp = now_iso()
+        if decision == 'accepted':
+            changes = {
+                'cash_refund_status': 'completed',
+                'cash_refund_acknowledged_by': g.user_id,
+                'cash_refund_acknowledged_at': timestamp,
+                'updated_at': timestamp,
+            }
+            event = _notice(
+                tx,
+                ctx['vendor_id'],
+                'order_amendment_cash_refund_confirmed',
+                'Customer confirmed repayment',
+                identifier,
+                ctx['anchor'],
+            )
+        else:
+            changes = {
+                'cash_refund_status': 'contested',
+                'cash_refund_contest_reason': reason,
+                'cash_refund_contested_by': g.user_id,
+                'cash_refund_contested_at': timestamp,
+                'updated_at': timestamp,
+            }
+            event = _notice(
+                tx,
+                ctx['vendor_id'],
+                'order_amendment_cash_refund_contested',
+                'Customer contested repayment',
+                identifier,
+                ctx['anchor'],
+            )
+        tx.update(ref, changes)
+        return {**proposal, **changes, 'uid': identifier}, event
+
+    body, event = acknowledge(db().transaction())
     deliver_push(event, lookup=doc)
     return jsonify(body)
 

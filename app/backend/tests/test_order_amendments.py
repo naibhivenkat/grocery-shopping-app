@@ -135,11 +135,30 @@ class AmendmentTests(unittest.TestCase):
         self.assertEqual(result.json['cash_refund_status'], 'pending')
         self.assertEqual(result.json['original_lines'][0]['partial_amount_paid'], 123.5)
         path = '/order-amendments/' + proposal.json['uid'] + '/cash-refund'
+        ack_path = path + '/acknowledge'
+        # Customer cannot acknowledge before vendor records repayment
+        self.assertEqual(self.post(ack_path, {'decision': 'accepted'}, user='customer').status_code, 409)
         self.assertEqual(self.post(path, {'reference': 'cash repaid in person'}, user='other_vendor').status_code, 403)
         self.assertEqual(self.post(path, {'reference': ''}, user='vendor').status_code, 422)
         result = self.post(path, {'reference': 'cash repaid in person'}, user='vendor')
-        self.assertEqual(result.json['cash_refund_status'], 'completed')
+        self.assertEqual(result.json['cash_refund_status'], 'awaiting_customer_confirmation')
         self.assertEqual(self.post(path, {'reference': 'retry'}, user='vendor').json, result.json)
+        # Only customer can acknowledge; contesting requires a reason
+        self.assertEqual(self.post(ack_path, {'decision': 'accepted'}, user='vendor').status_code, 403)
+        self.assertEqual(self.post(ack_path, {'decision': 'contested', 'reason': 'no'}, user='customer').status_code, 422)
+        contested = self.post(ack_path, {'decision': 'contested', 'reason': 'Did not receive cash'}, user='customer')
+        self.assertEqual(contested.status_code, 200, contested.json)
+        self.assertEqual(contested.json['cash_refund_status'], 'contested')
+        # Vendor can re-record after contestation, then customer confirms
+        re_recorded = self.post(path, {'reference': 'UPI ref 98765'}, user='vendor')
+        self.assertEqual(re_recorded.status_code, 200)
+        self.assertEqual(re_recorded.json['cash_refund_status'], 'awaiting_customer_confirmation')
+        confirmed = self.post(ack_path, {'decision': 'accepted'}, user='customer')
+        self.assertEqual(confirmed.status_code, 200, confirmed.json)
+        self.assertEqual(confirmed.json['cash_refund_status'], 'completed')
+        # Idempotent repeat accept; cannot contest after completed
+        self.assertEqual(self.post(ack_path, {'decision': 'accepted'}, user='customer').json, confirmed.json)
+        self.assertEqual(self.post(ack_path, {'decision': 'contested', 'reason': 'Too late'}, user='customer').status_code, 409)
         self.provider.payment.refund.assert_not_called()
 
     def test_authorization_stale_revision_and_idempotency(self):
@@ -1341,3 +1360,132 @@ class AmendmentTests(unittest.TestCase):
         }, user='vendor', key='self-kh-404-1')
         self.assertEqual(resp.status_code, 404)
         self.assertEqual(resp.json['detail'], 'A customer ledger requires a different shop owner')
+
+    def test_price_amendment_reconciliation_100_to_85_and_115_cash_and_khata(self):
+        # Set up a 100.00 item for exact 100 -> 85 and 100 -> 115 scenarios
+        self.store.data[(storage.SHOP_ITEMS, 'pack')] = {
+            'vendor_id': 'vendor', 'name': 'Pack', 'price': 100.0, 'stock_quantity': 50,
+            'is_available': True, 'selling_unit': 'pack', 'stock_unit': 'pack', 'pricing_quantity': 1,
+        }
+
+        def place_100(method, paid=False):
+            res = self.post('/orders', {'item_id': 'pack', 'quantity': 1, 'quantity_unit': 'pack', 'payment_method': method}, user='customer')
+            self.assertEqual(res.status_code, 201, res.json)
+            oid = res.json['order_id']
+            if method == 'khata':
+                k_req = res.json['khata_request_id']
+                self.assertEqual(
+                    self.post(f'/vendors/khata/order-requests/{k_req}/decision', {'decision': 'accepted'}, user='vendor').status_code,
+                    200,
+                )
+            if method == 'cash' and paid:
+                self.assertEqual(self.post(f'/vendors/orders/{oid}/payment/confirm', {'method': 'cash'}, user='vendor').status_code, 200)
+            return oid
+
+        # 1. 100 -> 85, unpaid cash: final payable becomes 85, no fictitious refund
+        oid1 = place_100('cash', paid=False)
+        p1 = self.post(f'/vendors/orders/{oid1}/amendments', {
+            'revision': 0, 'reason': 'Discounted price',
+            'lines': [{'item_id': 'pack', 'quantity': 1, 'quantity_unit': 'pack', 'unit_price': 85.0}],
+        }, user='vendor', key='rec-100-85-unpaid')
+        self.assertEqual(p1.status_code, 201, p1.json)
+        d1 = self.post(f"/order-amendments/{p1.json['uid']}/decision", {'decision': 'accepted', 'revision': 0}, user='customer')
+        self.assertEqual(d1.status_code, 200, d1.json)
+        self.assertEqual(d1.json['cash_refund_amount'], 0)
+        self.assertEqual(d1.json['cash_refund_status'], 'none')
+        self.assertEqual(d1.json['amount_due'], 85.0)
+        row1 = self.store.data[(storage.CUSTOMER_ORDERS, oid1)]
+        self.assertEqual(row1['total_price'], 85.0)
+        self.assertEqual(row1['due_amount'], 85.0)
+        self.assertEqual(row1['partial_amount_paid'], 0)
+
+        # 2. 100 -> 85, paid cash: 15 excess tracked -> vendor records -> customer confirms
+        oid2 = place_100('cash', paid=True)
+        p2 = self.post(f'/vendors/orders/{oid2}/amendments', {
+            'revision': 0, 'reason': 'Price drop',
+            'lines': [{'item_id': 'pack', 'quantity': 1, 'quantity_unit': 'pack', 'unit_price': 85.0}],
+        }, user='vendor', key='rec-100-85-paid')
+        self.assertEqual(p2.status_code, 201, p2.json)
+        d2 = self.post(f"/order-amendments/{p2.json['uid']}/decision", {'decision': 'accepted', 'revision': 0}, user='customer')
+        self.assertEqual(d2.status_code, 200, d2.json)
+        self.assertEqual(d2.json['cash_refund_amount'], 15.0)
+        self.assertEqual(d2.json['cash_refund_status'], 'pending')
+        rec2 = self.post(f"/order-amendments/{p2.json['uid']}/cash-refund", {'reference': 'Cash returned 15'}, user='vendor')
+        self.assertEqual(rec2.json['cash_refund_status'], 'awaiting_customer_confirmation')
+        ack2 = self.post(f"/order-amendments/{p2.json['uid']}/cash-refund/acknowledge", {'decision': 'accepted'}, user='customer')
+        self.assertEqual(ack2.json['cash_refund_status'], 'completed')
+
+        # 3. 100 -> 85, Khata (unsettled): Khata ledger balance reduced by 15 via debit entry
+        self.store.data[(storage.KHATA_LEDGERS, 'ledger_100')] = {
+            'vendor_id': 'vendor', 'customer_id': 'customer', 'status': 'active', 'balance': 0.0, 'credit_limit': 1000.0,
+        }
+        oid3 = place_100('khata')
+        ledger_id = self.store.data[(storage.CUSTOMER_ORDERS, oid3)]['khata_ledger_id']
+        bal_before = self.store.data[(storage.KHATA_LEDGERS, ledger_id)]['balance']
+        p3 = self.post(f'/vendors/orders/{oid3}/amendments', {
+            'revision': 0, 'reason': 'Khata reduction',
+            'lines': [{'item_id': 'pack', 'quantity': 1, 'quantity_unit': 'pack', 'unit_price': 85.0}],
+        }, user='vendor', key='rec-100-85-khata')
+        d3 = self.post(f"/order-amendments/{p3.json['uid']}/decision", {'decision': 'accepted', 'revision': 0}, user='customer')
+        self.assertEqual(d3.status_code, 200, d3.json)
+        self.assertAlmostEqual(self.store.data[(storage.KHATA_LEDGERS, ledger_id)]['balance'], round(bal_before - 15.0, 2))
+        self.assertEqual(d3.json['cash_refund_status'], 'none')
+
+        # 4. 100 -> 115, Khata: rejected leaves balance untouched; accepted adds 15 credit entry
+        p4_rej = self.post(f'/vendors/orders/{oid3}/amendments', {
+            'revision': 1, 'reason': 'Higher price test',
+            'lines': [{'item_id': 'pack', 'quantity': 1, 'quantity_unit': 'pack', 'unit_price': 115.0}],
+        }, user='vendor', key='rec-100-115-khata-rej')
+        self.assertEqual(self.post(f"/order-amendments/{p4_rej.json['uid']}/decision", {'decision': 'rejected', 'revision': 1}, user='customer').status_code, 200)
+        self.assertAlmostEqual(self.store.data[(storage.KHATA_LEDGERS, ledger_id)]['balance'], round(bal_before - 15.0, 2))
+
+        p4_acc = self.post(f'/vendors/orders/{oid3}/amendments', {
+            'revision': 1, 'reason': 'Higher price accepted',
+            'lines': [{'item_id': 'pack', 'quantity': 1, 'quantity_unit': 'pack', 'unit_price': 115.0}],
+        }, user='vendor', key='rec-100-115-khata-acc')
+        d4 = self.post(f"/order-amendments/{p4_acc.json['uid']}/decision", {'decision': 'accepted', 'revision': 1}, user='customer')
+        self.assertEqual(d4.status_code, 200, d4.json)
+        self.assertAlmostEqual(self.store.data[(storage.KHATA_LEDGERS, ledger_id)]['balance'], round(bal_before + 15.0, 2))
+
+        # 5. 100 -> 115, paid cash: 15 additional due
+        oid5 = place_100('cash', paid=True)
+        p5 = self.post(f'/vendors/orders/{oid5}/amendments', {
+            'revision': 0, 'reason': 'Extra 15',
+            'lines': [{'item_id': 'pack', 'quantity': 1, 'quantity_unit': 'pack', 'unit_price': 115.0}],
+        }, user='vendor', key='rec-100-115-cash')
+        d5 = self.post(f"/order-amendments/{p5.json['uid']}/decision", {'decision': 'accepted', 'revision': 0}, user='customer')
+        self.assertEqual(d5.status_code, 200, d5.json)
+        self.assertEqual(d5.json['amount_due'], 15.0)
+        row5 = self.store.data[(storage.CUSTOMER_ORDERS, oid5)]
+        self.assertEqual(row5['total_price'], 115.0)
+        self.assertEqual(row5['partial_amount_paid'], 100.0)
+        self.assertEqual(row5['due_amount'], 15.0)
+        self.assertEqual(row5['payment_status'], 'partially_paid')
+
+    def test_order_status_authorization_blocks_customer_and_unrelated_vendor(self):
+        self.place('cash')
+        oid = self.anchor
+        # Customer cannot update order status
+        self.assertEqual(
+            self.client.put(f'/vendors/orders/{oid}/status', json={'status': 'confirmed'}, headers={'Authorization': 'Bearer customer'}).status_code,
+            403,
+        )
+        # Unrelated vendor cannot update order status
+        self.assertEqual(
+            self.client.put(f'/vendors/orders/{oid}/status', json={'status': 'confirmed'}, headers={'Authorization': 'Bearer other_vendor'}).status_code,
+            403,
+        )
+        # Owning vendor can update order status
+        self.assertEqual(
+            self.client.put(f'/vendors/orders/{oid}/status', json={'status': 'confirmed'}, headers={'Authorization': 'Bearer vendor'}).status_code,
+            200,
+        )
+        # Customer & unrelated vendor cannot use status-correction
+        self.assertEqual(
+            self.post(f'/vendors/orders/{oid}/status-correction', {'status': 'pending', 'reason': 'test correction'}, user='customer').status_code,
+            403,
+        )
+        self.assertEqual(
+            self.post(f'/vendors/orders/{oid}/status-correction', {'status': 'pending', 'reason': 'test correction'}, user='other_vendor').status_code,
+            403,
+        )
