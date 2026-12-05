@@ -8,7 +8,7 @@ from unittest.mock import patch
 from flask import Flask
 import auth_utils
 import db as storage
-from routes import khata, shops, vendors
+from routes import khata, notifications, shops, vendors
 
 
 class Snapshot:
@@ -231,6 +231,7 @@ class ShopLocationAndKhataOrdersTest(unittest.TestCase):
         self.app.register_blueprint(khata.khata_bp)
         self.app.register_blueprint(vendors.vendors_bp)
         self.app.register_blueprint(shops.shops_bp)
+        self.app.register_blueprint(notifications.notifications_bp)
         self.client = self.app.test_client()
 
         def decode_token(token):
@@ -244,6 +245,8 @@ class ShopLocationAndKhataOrdersTest(unittest.TestCase):
             patch.object(khata, "db", return_value=self.store),
             patch.object(khata, "col", self.store.collection),
             patch.object(khata, "doc", lambda c, i: Ref(self.store, c, i)),
+            patch.object(notifications, "col", self.store.collection),
+            patch.object(notifications, "doc", lambda c, i: Ref(self.store, c, i)),
             patch.object(vendors, "db", return_value=self.store),
             patch.object(vendors, "col", self.store.collection),
             patch.object(vendors, "doc", lambda c, i: Ref(self.store, c, i)),
@@ -504,3 +507,29 @@ class ShopLocationAndKhataOrdersTest(unittest.TestCase):
             headers=self._headers("vendor1"),
         ).get_json()
         self.assertEqual([o["order_id"] for o in price_desc], ["ord1", "ord2"])
+
+    def test_notifications_include_stable_order_id_for_owning_user_only(self):
+        self.store.data[(storage.NOTIFICATIONS, "notif_cust")] = {
+            "user_id": "cust1",
+            "type": "order_status",
+            "title": "Order delivered",
+            "body": "Your order was delivered",
+            "reference_id": "ord1",
+            "is_read": False,
+            "created_at": "2026-12-05T10:00:00Z",
+        }
+        self.store.data[(storage.NOTIFICATIONS, "notif_other")] = {
+            "user_id": "vendor2",
+            "type": "order_status",
+            "title": "Other order",
+            "body": "Other",
+            "reference_id": "ord_other",
+            "is_read": False,
+            "created_at": "2026-12-05T10:00:00Z",
+        }
+        resp = self.client.get("/notifications", headers=self._headers("cust1"))
+        self.assertEqual(resp.status_code, 200)
+        items = resp.get_json()
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["order_id"], "ord1")
+        self.assertEqual(items[0]["reference_id"], "ord1")

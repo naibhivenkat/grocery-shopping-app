@@ -54,7 +54,21 @@ def list_notifications():
     query = col(NOTIFICATIONS).where(
         filter=FieldFilter("user_id", "==", g.user_id)
     )
-    items = [to_dict(d) for d in query.stream()]
+    items = []
+    for d in query.stream():
+        item = to_dict(d)
+        kind = str(item.get("type") or "").strip().lower()
+        ref = item.get("reference_id")
+        if (
+            not item.get("order_id")
+            and ref
+            and (
+                kind.startswith(("order", "khata_order", "refund", "excess_credit"))
+                or kind in {"payment_received", "new_order"}
+            )
+        ):
+            item["order_id"] = ref
+        items.append(item)
     items.sort(key=lambda n: n.get("created_at") or "", reverse=True)
     return jsonify(items)
 
