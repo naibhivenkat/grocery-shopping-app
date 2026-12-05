@@ -85,9 +85,17 @@ def deliver_push(event, *, lookup=None):
                 ownership = (lookup or storage.doc)("device_tokens", device_token_id(token)).get()
                 if not ownership.exists or (ownership.to_dict() or {}).get("user_id") != event["user_id"]:
                     continue
+                fcm_data = {
+                    field: str(event[field])
+                    for field in ("user_id", "type", "reference_id")
+                }
+                if event.get("order_id") is not None:
+                    fcm_data["order_id"] = str(event["order_id"])
+                    if event.get("workspace_type") is not None:
+                        fcm_data["workspace_type"] = str(event["workspace_type"])
                 messaging.send(messaging.Message(token=token,
                     notification=messaging.Notification(title=event["title"], body=event["body"]),
-                    data={field: str(event[field]) for field in ("user_id", "type", "reference_id")},
+                    data=fcm_data,
                     android=messaging.AndroidConfig(priority="high")))
             except Exception:
                 # Do not log token values or let push failures affect the business action.

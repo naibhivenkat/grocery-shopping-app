@@ -198,13 +198,13 @@ def list_orders():
         order = d.to_dict() or {}
         if order.get("vendor_id") != g.user_id:
             continue
-        if order.get("khata_approval_status") in {"pending", "rejected"}:
-            continue
         result = to_dict(d)
         result.pop("lifecycle_receipts", None)
         result["lifecycle"] = project(order)
         result["allowed_actions"] = []
         try:
+            if order.get("khata_approval_status") in {"pending", "rejected"}:
+                raise KhataError("Khata order request must be approved by the vendor first", 409)
             if order.get("refund_status") in {"processing", "retryable", "submitted", "requires_review", "completed"}:
                 raise KhataError("Refund is in progress or already processed", 409)
             guard_order_mutation(None, order, lookup=cached_lookup)

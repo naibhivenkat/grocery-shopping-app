@@ -57,9 +57,55 @@ def _customer_name(user_id: str) -> str:
 
 # ── Shop item browsing ─────────────────────────────────────────────────────
 
+import math
+
+
 def _fill_missing(item: dict, field: str, value):
     if item.get(field) in (None, "") and value not in (None, ""):
         item[field] = value
+
+
+def _valid_coords(lat, lng):
+    try:
+        lat_f = float(lat)
+        lng_f = float(lng)
+    except (TypeError, ValueError):
+        return None, None
+    if not (math.isfinite(lat_f) and math.isfinite(lng_f)):
+        return None, None
+    if not (-90.0 <= lat_f <= 90.0 and -180.0 <= lng_f <= 180.0):
+        return None, None
+    return lat_f, lng_f
+
+
+def _format_shop_address(details, fallback=None):
+    parts = []
+    seen = set()
+
+    def _add(val):
+        if not isinstance(val, str):
+            return
+        clean = " ".join(val.split()).strip(" ,")
+        if not clean or clean.lower() in {"null", "none", "n/a"}:
+            return
+        key = clean.lower()
+        if key not in seen:
+            seen.add(key)
+            parts.append(clean)
+
+    if isinstance(details, dict):
+        for field in ("house_building", "street_area", "landmark", "city", "state"):
+            _add(details.get(field))
+        pin = str(details.get("pincode") or "").strip()
+        if pin and pin.lower() not in {"null", "none"} and pin.lower() not in seen:
+            if parts:
+                parts[-1] = f"{parts[-1]} - {pin}"
+            else:
+                parts.append(pin)
+    if not parts and isinstance(fallback, str):
+        for seg in fallback.split(","):
+            _add(seg)
+    return ", ".join(parts)
 
 
 def _with_vendor_profile(item: dict) -> dict:
@@ -78,31 +124,60 @@ def _with_vendor_profile(item: dict) -> dict:
             "vendor_shop_description",
             "vendor_address_details",
             "vendor_owner_name",
+            "vendor_rating",
+            "vendor_review_count",
+            "vendor_formatted_address",
         )
     )
     if not needs_profile:
         return item
 
     vendor = doc(USERS, vendor_id).get()
-    if not vendor.exists:
-        return item
-
-    data = vendor.to_dict() or {}
+    data = (vendor.to_dict() or {}) if vendor.exists else {}
     enriched = dict(item)
-    if "customer_id" not in item and data.get("shop_name"):
-        enriched["vendor_name"] = data["shop_name"]
-    _fill_missing(
-        enriched,
-        "vendor_name",
-        data.get("shop_name") or data.get("full_name"),
+    if data:
+        if "customer_id" not in item and data.get("shop_name"):
+            enriched["vendor_name"] = data["shop_name"]
+        _fill_missing(
+            enriched,
+            "vendor_name",
+            data.get("shop_name") or data.get("full_name"),
+        )
+        _fill_missing(enriched, "vendor_phone", data.get("phone"))
+        _fill_missing(enriched, "vendor_email", data.get("email"))
+        lat, lng = _valid_coords(
+            enriched.get("vendor_latitude") if enriched.get("vendor_latitude") not in (None, "") else data.get("latitude"),
+            enriched.get("vendor_longitude") if enriched.get("vendor_longitude") not in (None, "") else data.get("longitude"),
+        )
+        if lat is not None and lng is not None:
+            enriched["vendor_latitude"] = lat
+            enriched["vendor_longitude"] = lng
+        else:
+            enriched.pop("vendor_latitude", None)
+            enriched.pop("vendor_longitude", None)
+        _fill_missing(enriched, "vendor_shop_description", data.get("shop_address"))
+        _fill_missing(enriched, "vendor_address_details", data.get("shop_address_details"))
+        _fill_missing(enriched, "vendor_owner_name", data.get("full_name"))
+        raw_rating = data.get("rating") if data.get("rating") not in (None, "") else data.get("average_rating")
+        try:
+            if raw_rating not in (None, ""):
+                r_val = float(raw_rating)
+                if math.isfinite(r_val) and 0 < r_val <= 5.0:
+                    _fill_missing(enriched, "vendor_rating", round(r_val, 2))
+        except (TypeError, ValueError):
+            pass
+        raw_rc = data.get("review_count")
+        try:
+            if raw_rc not in (None, "") and int(raw_rc) >= 0:
+                _fill_missing(enriched, "vendor_review_count", int(raw_rc))
+        except (TypeError, ValueError):
+            pass
+    formatted_addr = _format_shop_address(
+        enriched.get("vendor_address_details"),
+        enriched.get("vendor_shop_description"),
     )
-    _fill_missing(enriched, "vendor_phone", data.get("phone"))
-    _fill_missing(enriched, "vendor_email", data.get("email"))
-    _fill_missing(enriched, "vendor_latitude", data.get("latitude"))
-    _fill_missing(enriched, "vendor_longitude", data.get("longitude"))
-    _fill_missing(enriched, "vendor_shop_description", data.get("shop_address"))
-    _fill_missing(enriched, "vendor_address_details", data.get("shop_address_details"))
-    _fill_missing(enriched, "vendor_owner_name", data.get("full_name"))
+    if formatted_addr:
+        _fill_missing(enriched, "vendor_formatted_address", formatted_addr)
     return enriched
 
 @shops_bp.get("/shops")

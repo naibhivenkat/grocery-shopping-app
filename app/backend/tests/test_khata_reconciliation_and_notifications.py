@@ -69,6 +69,9 @@ class Collection:
     def where(self, *, filter):
         return Query(self.store, self.name).where(filter=filter)
 
+    def stream(self):
+        return Query(self.store, self.name).stream()
+
 
 class Transaction:
     def __init__(self, store):
@@ -620,3 +623,105 @@ class KhataReconciliationAndNotificationsTest(unittest.TestCase):
         vend_ledgers = self.client.get("/khata/ledgers", headers=self._headers("vendor1")).get_json()
         self.assertEqual(cust_ledgers[0]["balance"], 250.0)
         self.assertEqual(vend_ledgers[0]["balance"], 250.0)
+
+    def test_khata_order_appears_in_vendor_orders_and_fcm_matches_inbox(self):
+        from notification_delivery import notification_data, deliver_push
+
+        self._seed_khata_order_request(req_id="req_vis", order_id="ord_vis")
+        self.store.data[(storage.USERS, "vendor1")]["fcm_tokens"] = ["tok_v1"]
+        self.store.data[("device_tokens", __import__("hashlib").sha256(b"tok_v1").hexdigest())] = {
+            "user_id": "vendor1",
+        }
+
+        event = notification_data(
+            "vendor1",
+            "khata_order_request",
+            "New Khata order request",
+            "Customer requested Khata order",
+            "ord_vis",
+        )
+        self.store.data[(storage.NOTIFICATIONS, "n_vis")] = event
+
+        with patch("notification_delivery.messaging.send") as mock_send:
+            deliver_push(event, lookup=lambda c, i: Ref(self.store, c, i))
+            self.assertEqual(mock_send.call_count, 1)
+            msg = mock_send.call_args.args[0]
+            self.assertEqual(msg.data["order_id"], "ord_vis")
+            self.assertEqual(msg.data["workspace_type"], "vendor")
+
+        # Vendor inbox notification survives refresh and includes order_id
+        vend_notifs = self.client.get(
+            "/notifications?workspace_type=vendor",
+            headers=self._headers("vendor1"),
+        ).get_json()
+        target_notif = next(n for n in vend_notifs if n["uid"] == "n_vis")
+        self.assertEqual(target_notif["order_id"], "ord_vis")
+        self.assertEqual(target_notif["workspace_type"], "vendor")
+
+        # Vendor Orders list includes pending Khata order with allowed_actions=[]
+        v_orders = self.client.get("/vendors/orders", headers=self._headers("vendor1")).get_json()
+        vis_order = next(o for o in v_orders if o["uid"] == "ord_vis")
+        self.assertEqual(vis_order["khata_approval_status"], "pending")
+        self.assertEqual(vis_order["allowed_actions"], [])
+
+    def test_shop_discovery_enrichment_coordinates_address_and_ratings(self):
+        from routes import shops as shops_route
+
+        self.app.register_blueprint(shops_route.shops_bp)
+        with (
+            patch.object(shops_route, "col", self.store.collection),
+            patch.object(shops_route, "doc", lambda c, i: Ref(self.store, c, i)),
+        ):
+            self.store.data[(storage.USERS, "v_good")] = {
+                "role": "vendor",
+                "shop_name": "Fresh Mart",
+                "latitude": 12.9716,
+                "longitude": 77.5946,
+                "rating": 4.6,
+                "review_count": 24,
+                "shop_address_details": {
+                    "house_building": "12",
+                    "street_area": "MG Road",
+                    "city": "Bengaluru",
+                    "state": "Bengaluru",
+                    "pincode": "560001",
+                },
+            }
+            self.store.data[(storage.USERS, "v_bad")] = {
+                "role": "vendor",
+                "shop_name": "NoCoord Shop",
+                "latitude": 999.0,
+                "longitude": -500.0,
+                "shop_address": "Main Bazaar, , null, Main Bazaar",
+            }
+            self.store.data[(storage.SHOP_ITEMS, "i_good")] = {
+                "vendor_id": "v_good",
+                "name": "Rice",
+                "price": 60.0,
+                "stock_quantity": 5,
+                "is_available": True,
+            }
+            self.store.data[(storage.SHOP_ITEMS, "i_bad")] = {
+                "vendor_id": "v_bad",
+                "name": "Dal",
+                "price": 80.0,
+                "stock_quantity": 5,
+                "is_available": True,
+            }
+
+            resp = self.client.get("/shops")
+            self.assertEqual(resp.status_code, 200)
+            rows = {r["uid"]: r for r in resp.get_json()}
+
+            good = rows["i_good"]
+            self.assertEqual(good["vendor_latitude"], 12.9716)
+            self.assertEqual(good["vendor_longitude"], 77.5946)
+            self.assertEqual(good["vendor_rating"], 4.6)
+            self.assertEqual(good["vendor_review_count"], 24)
+            self.assertEqual(good["vendor_formatted_address"], "12, MG Road, Bengaluru - 560001")
+
+            bad = rows["i_bad"]
+            self.assertNotIn("vendor_latitude", bad)
+            self.assertNotIn("vendor_longitude", bad)
+            self.assertNotIn("vendor_rating", bad)
+            self.assertEqual(bad["vendor_formatted_address"], "Main Bazaar")

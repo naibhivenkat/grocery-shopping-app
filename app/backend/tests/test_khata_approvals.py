@@ -36,10 +36,13 @@ class KhataApprovalWorkflowTests(unittest.TestCase):
         req_id = res.json["khata_request_id"]
         order_id = res.json["order_id"]
 
-        # Pending request: absent from vendor's accepted order list and Khata ledger
+        # Pending request: visible in vendor orders for Order Details approval,
+        # but Khata ledger balance/transactions remain unchanged until accepted.
         v_orders = self.client.get("/vendors/orders", headers={"Authorization": "Bearer vendor"})
         self.assertEqual(v_orders.status_code, 200)
-        self.assertEqual([o["id"] for o in v_orders.json], [])
+        self.assertEqual([o["uid"] for o in v_orders.json], [order_id])
+        self.assertEqual(v_orders.json[0]["khata_approval_status"], "pending")
+        self.assertEqual(v_orders.json[0]["allowed_actions"], [])
         self.assertEqual(self.store.data[(storage.KHATA_LEDGERS, "legacy")]["balance"], 50.0)
         self.assertEqual(self.values(storage.KHATA_TRANSACTIONS), [])
 
@@ -106,7 +109,10 @@ class KhataApprovalWorkflowTests(unittest.TestCase):
         self.assertEqual(self.store.data[(storage.KHATA_LEDGERS, "legacy")]["balance"], 50.0)
         self.assertEqual(self.values(storage.KHATA_TRANSACTIONS), [])
         v_orders = self.client.get("/vendors/orders", headers={"Authorization": "Bearer vendor"})
-        self.assertEqual(v_orders.json, [])
+        self.assertEqual(len(v_orders.json), 1)
+        self.assertEqual(v_orders.json[0]["status"], "rejected")
+        self.assertEqual(v_orders.json[0]["khata_approval_status"], "rejected")
+        self.assertEqual(v_orders.json[0]["due_amount"], 0.0)
 
         # Cannot accept after rejection
         self.assertEqual(
