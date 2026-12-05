@@ -17,9 +17,46 @@ def device_token_id(token):
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-def notification_data(user_id, kind, title, body, reference_id):
-    return {"user_id": user_id, "type": kind, "title": title, "body": body,
-            "reference_id": reference_id, "is_read": False, "created_at": now_iso()}
+_VENDOR_NOTIFICATION_PREFIXES = (
+    "subscription_",
+    "payout_",
+)
+_VENDOR_NOTIFICATION_TYPES = {
+    "new_order",
+    "khata_order_request",
+    "khata_limit_request",
+    "khata_payment_pending",
+    "excess_credit_request",
+    "order_amendment_request",
+    "promotion_review",
+    "payment_approved",
+    "payment_rejected",
+}
+
+
+def infer_workspace_type(kind: str) -> str:
+    clean = str(kind or "").strip().lower()
+    if clean in _VENDOR_NOTIFICATION_TYPES or clean.startswith(_VENDOR_NOTIFICATION_PREFIXES):
+        return "vendor"
+    return "customer"
+
+
+def notification_data(user_id, kind, title, body, reference_id, *, workspace_type=None):
+    resolved_workspace = (
+        workspace_type
+        if workspace_type in {"customer", "vendor"}
+        else infer_workspace_type(kind)
+    )
+    return {
+        "user_id": user_id,
+        "type": kind,
+        "workspace_type": resolved_workspace,
+        "title": title,
+        "body": body,
+        "reference_id": reference_id,
+        "is_read": False,
+        "created_at": now_iso(),
+    }
 
 
 def deliver_push(event, *, lookup=None):

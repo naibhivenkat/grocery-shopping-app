@@ -6,7 +6,7 @@ from google.cloud.firestore_v1.base_query import FieldFilter
 
 from auth_utils import require_auth
 from db import NOTIFICATIONS, USERS, col, doc, db, to_dict, now_iso
-from notification_delivery import device_token_id
+from notification_delivery import device_token_id, infer_workspace_type
 
 
 notifications_bp = Blueprint("notifications", __name__)
@@ -51,6 +51,10 @@ def device_token():
 @notifications_bp.get("/notifications")
 @require_auth
 def list_notifications():
+    workspace_filter = (request.args.get("workspace_type") or "").strip().lower()
+    if workspace_filter and workspace_filter not in {"customer", "vendor"}:
+        return jsonify({"detail": "workspace_type must be 'customer' or 'vendor'"}), 422
+
     query = col(NOTIFICATIONS).where(
         filter=FieldFilter("user_id", "==", g.user_id)
     )
@@ -58,6 +62,12 @@ def list_notifications():
     for d in query.stream():
         item = to_dict(d)
         kind = str(item.get("type") or "").strip().lower()
+        workspace_type = item.get("workspace_type")
+        if workspace_type not in {"customer", "vendor"}:
+            workspace_type = infer_workspace_type(kind)
+        item["workspace_type"] = workspace_type
+        if workspace_filter and workspace_type != workspace_filter:
+            continue
         ref = item.get("reference_id")
         if (
             not item.get("order_id")
