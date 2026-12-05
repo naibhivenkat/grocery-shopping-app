@@ -8,7 +8,7 @@ from unittest.mock import patch
 from flask import Flask
 import auth_utils
 import db as storage
-from routes import khata, notifications
+from routes import khata, notifications, vendors
 from services.khata_allocation import allocate_equal_paise
 
 
@@ -90,6 +90,9 @@ class Transaction:
     def set(self, ref, data, merge=False):
         self._queue("set", ref, data, merge)
 
+    def create(self, ref, data):
+        self._queue("set", ref, data, False)
+
     def update(self, ref, data):
         self._queue("update", ref, data, True)
 
@@ -155,10 +158,11 @@ class KhataReconciliationAndNotificationsTest(unittest.TestCase):
         self.app = Flask(__name__)
         self.app.register_blueprint(khata.khata_bp)
         self.app.register_blueprint(notifications.notifications_bp)
+        self.app.register_blueprint(vendors.vendors_bp)
         self.client = self.app.test_client()
 
         def decode_token(token):
-            roles = {"vendor1": "vendor", "cust1": "customer"}
+            roles = {"vendor1": "vendor", "vendor2": "vendor", "cust1": "customer"}
             return {"sub": token, "role": roles[token]}
 
         self.patches = [
@@ -168,11 +172,16 @@ class KhataReconciliationAndNotificationsTest(unittest.TestCase):
             patch.object(khata, "db", return_value=self.store),
             patch.object(khata, "col", self.store.collection),
             patch.object(khata, "doc", lambda c, i: Ref(self.store, c, i)),
+            patch.object(vendors, "db", return_value=self.store),
+            patch.object(vendors, "col", self.store.collection),
+            patch.object(vendors, "doc", lambda c, i: Ref(self.store, c, i)),
             patch.object(notifications, "col", self.store.collection),
             patch.object(notifications, "doc", lambda c, i: Ref(self.store, c, i)),
             patch.object(khata.firestore, "transactional", transactional),
+            patch.object(vendors.firestore, "transactional", transactional),
             patch.object(auth_utils, "decode_token", side_effect=decode_token),
             patch.object(khata, "deliver_push"),
+            patch.object(vendors, "deliver_push"),
         ]
         for p in self.patches:
             p.start()
@@ -371,3 +380,243 @@ class KhataReconciliationAndNotificationsTest(unittest.TestCase):
             headers=self._headers("cust1"),
         )
         self.assertEqual(invalid.status_code, 422)
+
+
+    def _seed_khata_order_request(self, req_id="req_k1", order_id="ord_k1", vendor_id="vendor1", customer_id="cust1", amount=400.0):
+        self.store.data[(storage.SHOP_ITEMS, "item_k1")] = {
+            "vendor_id": vendor_id,
+            "name": "Atta 10kg",
+            "price": amount,
+            "stock_quantity": 5,
+            "is_available": True,
+        }
+        self.store.data[(storage.CUSTOMER_ORDERS, order_id)] = {
+            "vendor_id": vendor_id,
+            "customer_id": customer_id,
+            "customer_name": "Customer One",
+            "shop_name": "Vendor Shop",
+            "item_id": "item_k1",
+            "item_name": "Atta 10kg",
+            "quantity": 1,
+            "total_price": amount,
+            "partial_amount_paid": 0.0,
+            "due_amount": amount,
+            "payment_method": "khata",
+            "payment_status": "pending",
+            "status": "pending",
+            "khata_approval_status": "pending",
+            "khata_request_id": req_id,
+            "order_reference": f"ORD-{order_id}",
+            "created_at": "2026-12-05T10:00:00Z",
+        }
+        self.store.data[("khata_order_requests", req_id)] = {
+            "request_id": req_id,
+            "batch_id": req_id,
+            "order_ids": [order_id],
+            "order_reference": f"ORD-{order_id}",
+            "vendor_id": vendor_id,
+            "customer_id": customer_id,
+            "customer_name": "Customer One",
+            "amount": amount,
+            "amount_paise": int(round(amount * 100)),
+            "status": "pending",
+            "created_at": "2026-12-05T10:00:00Z",
+        }
+
+    def test_khata_order_notification_has_order_id_and_vendor_accept_reject_rbac_and_idempotency(self):
+        from notification_delivery import notification_data
+
+        # 1. Order-related notification includes stable order_id and workspace_type
+        notif = notification_data(
+            "vendor1",
+            "khata_order_request",
+            "New Khata order request",
+            "Requested Khata order",
+            "ord_k1",
+        )
+        self.assertEqual(notif["order_id"], "ord_k1")
+        self.assertEqual(notif["reference_id"], "ord_k1")
+        self.assertEqual(notif["workspace_type"], "vendor")
+
+        # 2. Seed pending Khata order request
+        self._seed_khata_order_request(req_id="req_accept", order_id="ord_accept")
+
+        # Customer cannot perform vendor-only approval
+        cust_resp = self.client.post(
+            "/vendors/khata/order-requests/req_accept/decision",
+            json={"decision": "accepted"},
+            headers=self._headers("cust1"),
+        )
+        self.assertEqual(cust_resp.status_code, 403)
+
+        # Unrelated vendor cannot access/approve another shop's request
+        self.store.data[(storage.USERS, "vendor2")] = {
+            "uid": "vendor2",
+            "role": "vendor",
+            "full_name": "Other Vendor",
+        }
+        other_resp = self.client.post(
+            "/vendors/khata/order-requests/req_accept/decision",
+            json={"decision": "accepted"},
+            headers=self._headers("vendor2"),
+        )
+        self.assertEqual(other_resp.status_code, 403)
+
+        # Non-existent request returns 404
+        missing_resp = self.client.post(
+            "/vendors/khata/order-requests/nonexistent_req/decision",
+            json={"decision": "accepted"},
+            headers=self._headers("vendor1"),
+        )
+        self.assertEqual(missing_resp.status_code, 404)
+
+        # Authorized vendor accepts request -> order & Khata updated, customer notified with order_id
+        acc = self.client.post(
+            "/vendors/khata/order-requests/req_accept/decision",
+            json={"decision": "accepted"},
+            headers=self._headers("vendor1"),
+        )
+        self.assertEqual(acc.status_code, 200)
+        order = self.store.data[(storage.CUSTOMER_ORDERS, "ord_accept")]
+        self.assertEqual(order["khata_approval_status"], "accepted")
+        self.assertEqual(order["status"], "confirmed")
+        self.assertEqual(self.store.data[(storage.KHATA_LEDGERS, self.ledger_id)]["balance"], 1400.0)
+
+        cust_notifs = self.client.get(
+            "/notifications?workspace_type=customer",
+            headers=self._headers("cust1"),
+        ).get_json()
+        acc_notif = next(n for n in cust_notifs if n["type"] == "khata_order_accepted")
+        self.assertEqual(acc_notif["order_id"], "ord_accept")
+
+        # Duplicate acceptance is idempotent (200) and does not double-charge Khata
+        dup_acc = self.client.post(
+            "/vendors/khata/order-requests/req_accept/decision",
+            json={"decision": "accepted"},
+            headers=self._headers("vendor1"),
+        )
+        self.assertEqual(dup_acc.status_code, 200)
+        self.assertEqual(self.store.data[(storage.KHATA_LEDGERS, self.ledger_id)]["balance"], 1400.0)
+
+        # Conflicting rejection after acceptance returns 409
+        conflict_rej = self.client.post(
+            "/vendors/khata/order-requests/req_accept/decision",
+            json={"decision": "rejected"},
+            headers=self._headers("vendor1"),
+        )
+        self.assertEqual(conflict_rej.status_code, 409)
+
+        # 3. Rejection flow restores stock, marks order rejected with 0 due, leaves ledger unchanged
+        self._seed_khata_order_request(req_id="req_reject", order_id="ord_reject")
+        rej = self.client.post(
+            "/vendors/khata/order-requests/req_reject/decision",
+            json={"decision": "rejected", "reason": "Out of credit"},
+            headers=self._headers("vendor1"),
+        )
+        self.assertEqual(rej.status_code, 200)
+        rej_order = self.store.data[(storage.CUSTOMER_ORDERS, "ord_reject")]
+        self.assertEqual(rej_order["khata_approval_status"], "rejected")
+        self.assertEqual(rej_order["status"], "rejected")
+        self.assertEqual(rej_order["due_amount"], 0.0)
+        self.assertEqual(self.store.data[(storage.SHOP_ITEMS, "item_k1")]["stock_quantity"], 6)
+        self.assertEqual(self.store.data[(storage.KHATA_LEDGERS, self.ledger_id)]["balance"], 1400.0)
+
+        cust_notifs_after = self.client.get(
+            "/notifications?workspace_type=customer",
+            headers=self._headers("cust1"),
+        ).get_json()
+        rej_notif = next(n for n in cust_notifs_after if n["type"] == "khata_order_rejected")
+        self.assertEqual(rej_notif["order_id"], "ord_reject")
+
+    def test_sequential_400_then_150_payment_allocation_and_duplicate_guard(self):
+        # Initial state: Order A = ₹400, Order B = ₹400, Ledger balance = ₹800.
+        self.store.data[(storage.KHATA_LEDGERS, self.ledger_id)]["balance"] = 800.0
+        for oid in ("ord_a", "ord_b"):
+            self.store.data[(storage.CUSTOMER_ORDERS, oid)] = {
+                "vendor_id": "vendor1",
+                "customer_id": "cust1",
+                "khata_ledger_id": self.ledger_id,
+                "order_reference": f"ORD-{oid.upper()}",
+                "total_price": 400.0,
+                "partial_amount_paid": 0.0,
+                "due_amount": 400.0,
+                "payment_method": "khata",
+                "payment_status": "pending",
+                "status": "confirmed",
+                "created_at": "2026-12-01T10:00:00Z",
+            }
+
+        # Payment 1: Vendor records ₹400 cash against Order A (default sequential single-order)
+        p1 = self.client.post(
+            "/khata/transactions",
+            json={
+                "ledger_id": self.ledger_id,
+                "type": "debit",
+                "amount": 400.0,
+                "payment_method": "cash",
+                "description": "Cash ₹400",
+                "order_id": "ord_a",
+            },
+            headers={**self._headers("vendor1"), "Idempotency-Key": "seq-p1"},
+        )
+        self.assertEqual(p1.status_code, 201)
+        self.assertEqual(self.store.data[(storage.CUSTOMER_ORDERS, "ord_a")]["due_amount"], 0.0)
+        self.assertEqual(self.store.data[(storage.CUSTOMER_ORDERS, "ord_a")]["payment_status"], "paid")
+        self.assertEqual(self.store.data[(storage.CUSTOMER_ORDERS, "ord_b")]["due_amount"], 400.0)
+        self.assertEqual(self.store.data[(storage.KHATA_LEDGERS, self.ledger_id)]["balance"], 400.0)
+
+        # Payment 2: Customer submits ₹150 cash payment against remaining Order B, vendor approves
+        p2 = self.client.post(
+            "/khata/transactions",
+            json={
+                "ledger_id": self.ledger_id,
+                "type": "debit",
+                "amount": 150.0,
+                "payment_method": "cash",
+                "description": "Cash ₹150",
+                "order_id": "ord_b",
+            },
+            headers={**self._headers("cust1"), "Idempotency-Key": "seq-p2"},
+        )
+        self.assertEqual(p2.status_code, 201)
+        txn2_id = p2.get_json()["uid"]
+
+        # Duplicate customer submission with same Idempotency-Key does not create a second pending txn
+        p2_dup = self.client.post(
+            "/khata/transactions",
+            json={
+                "ledger_id": self.ledger_id,
+                "type": "debit",
+                "amount": 150.0,
+                "payment_method": "cash",
+                "description": "Cash ₹150",
+                "order_id": "ord_b",
+            },
+            headers={**self._headers("cust1"), "Idempotency-Key": "seq-p2"},
+        )
+        self.assertEqual(p2_dup.status_code, 200)
+
+        # Vendor approves the ₹150 payment
+        approve = self.client.post(
+            f"/khata/transactions/{txn2_id}/approve",
+            json={},
+            headers=self._headers("vendor1"),
+        )
+        self.assertEqual(approve.status_code, 200)
+        # Duplicate approval does not allocate twice
+        approve_dup = self.client.post(
+            f"/khata/transactions/{txn2_id}/approve",
+            json={},
+            headers=self._headers("vendor1"),
+        )
+        self.assertIn(approve_dup.status_code, (200, 409))
+
+        self.assertEqual(self.store.data[(storage.CUSTOMER_ORDERS, "ord_b")]["due_amount"], 250.0)
+        self.assertEqual(self.store.data[(storage.CUSTOMER_ORDERS, "ord_b")]["payment_status"], "partially_paid")
+        self.assertEqual(self.store.data[(storage.KHATA_LEDGERS, self.ledger_id)]["balance"], 250.0)
+
+        # Customer and vendor see the exact same balance (₹250.0)
+        cust_ledgers = self.client.get("/khata/ledgers", headers=self._headers("cust1")).get_json()
+        vend_ledgers = self.client.get("/khata/ledgers", headers=self._headers("vendor1")).get_json()
+        self.assertEqual(cust_ledgers[0]["balance"], 250.0)
+        self.assertEqual(vend_ledgers[0]["balance"], 250.0)

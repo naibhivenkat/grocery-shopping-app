@@ -47,7 +47,8 @@ def notification_data(user_id, kind, title, body, reference_id, *, workspace_typ
         if workspace_type in {"customer", "vendor"}
         else infer_workspace_type(kind)
     )
-    return {
+    clean_kind = str(kind or "").strip().lower()
+    payload = {
         "user_id": user_id,
         "type": kind,
         "workspace_type": resolved_workspace,
@@ -57,6 +58,12 @@ def notification_data(user_id, kind, title, body, reference_id, *, workspace_typ
         "is_read": False,
         "created_at": now_iso(),
     }
+    if reference_id and (
+        clean_kind.startswith(("order", "khata_order", "refund", "excess_credit"))
+        or clean_kind in {"payment_received", "new_order"}
+    ):
+        payload["order_id"] = reference_id
+    return payload
 
 
 def deliver_push(event, *, lookup=None):
