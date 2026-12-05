@@ -1,6 +1,7 @@
 """`/vendors/*` endpoints consumed by `VendorRemoteDataSource`."""
 
 import hashlib
+import math
 
 from firebase_admin import firestore
 from flask import Blueprint, g, jsonify, request
@@ -80,6 +81,7 @@ def _vendor_profile_fields():
         "vendor_latitude": data.get("latitude"),
         "vendor_longitude": data.get("longitude"),
         "vendor_shop_description": data.get("shop_address"),
+        "vendor_address_details": data.get("shop_address_details"),
         "city_id": data.get("city_id"),
     }
 
@@ -1499,3 +1501,161 @@ def decide_khata_order_request(request_id):
     if event:
         deliver_push(event, lookup=doc)
     return jsonify(body)
+
+
+_LOCATION_ADDRESS_FIELDS = (
+    "house_number",
+    "street",
+    "area",
+    "city",
+    "district",
+    "state",
+    "pincode",
+    "country",
+)
+
+
+def _compose_shop_address(details: dict) -> str:
+    parts = [
+        str(details.get(f) or "").strip()
+        for f in _LOCATION_ADDRESS_FIELDS
+        if str(details.get(f) or "").strip()
+    ]
+    return ", ".join(parts)
+
+
+def _shop_location_response(user_id: str, data: dict) -> dict:
+    details = dict(data.get("shop_address_details") or {})
+    return {
+        "vendor_id": user_id,
+        "shop_name": data.get("shop_name") or data.get("full_name") or "",
+        "shop_address": data.get("shop_address") or _compose_shop_address(details),
+        "house_number": details.get("house_number") or "",
+        "street": details.get("street") or "",
+        "area": details.get("area") or "",
+        "city": details.get("city") or data.get("city_name") or "",
+        "district": details.get("district") or "",
+        "state": details.get("state") or "",
+        "pincode": details.get("pincode") or "",
+        "country": details.get("country") or "",
+        "latitude": data.get("latitude"),
+        "longitude": data.get("longitude"),
+        "location_source": data.get("location_source"),
+        "location_updated_at": data.get("location_updated_at") or data.get("updated_at"),
+    }
+
+
+def _parse_coord(value, label: str, min_val: float, max_val: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise KhataError(f"{label} must be a valid number")
+    num = float(value)
+    if not math.isfinite(num) or num < min_val or num > max_val:
+        raise KhataError(f"{label} must be between {min_val} and {max_val}")
+    return num
+
+
+@vendors_bp.get("/vendors/shop-location")
+@require_role("vendor")
+def get_vendor_shop_location():
+    snap = doc(USERS, g.user_id).get()
+    if not snap.exists:
+        raise KhataError("Vendor profile not found", 404)
+    return jsonify(_shop_location_response(g.user_id, snap.to_dict() or {}))
+
+
+@vendors_bp.put("/vendors/shop-location")
+@require_role("vendor")
+def update_vendor_shop_location():
+    payload = _payload()
+    allowed = (
+        {"shop_address", "latitude", "longitude", "location_source", "vendor_id", "shop_id"}
+        | set(_LOCATION_ADDRESS_FIELDS)
+    )
+    if set(payload) - allowed:
+        raise KhataError("Unsupported shop location fields")
+
+    target_vendor_id = payload.get("vendor_id") or payload.get("shop_id")
+    if target_vendor_id is not None and target_vendor_id != g.user_id:
+        raise KhataError("Cannot update another vendor's shop location", 403)
+
+    user_ref = doc(USERS, g.user_id)
+    snap = user_ref.get()
+    if not snap.exists:
+        raise KhataError("Vendor profile not found", 404)
+    existing = snap.to_dict() or {}
+    existing_details = dict(existing.get("shop_address_details") or {})
+
+    new_details = dict(existing_details)
+    for field in _LOCATION_ADDRESS_FIELDS:
+        if field in payload:
+            val = _text(payload.get(field), field, 200)
+            # Do not overwrite valid existing address parts with empty strings.
+            if val:
+                new_details[field] = val
+
+    shop_address = existing.get("shop_address") or ""
+    if "shop_address" in payload:
+        candidate = _text(payload.get("shop_address"), "shop_address", 1000)
+        if candidate:
+            shop_address = candidate
+    composed = _compose_shop_address(new_details)
+    if not shop_address and composed:
+        shop_address = composed
+    elif ("shop_address" not in payload or not str(payload.get("shop_address") or "").strip()) and composed:
+        shop_address = composed
+
+    if not shop_address:
+        raise KhataError("Shop address or structured address fields are required")
+
+    has_lat = payload.get("latitude") is not None
+    has_lng = payload.get("longitude") is not None
+    if has_lat != has_lng:
+        raise KhataError("Both latitude and longitude must be provided together")
+
+    lat = existing.get("latitude")
+    lng = existing.get("longitude")
+    if has_lat and has_lng:
+        lat = _parse_coord(payload.get("latitude"), "latitude", -90.0, 90.0)
+        lng = _parse_coord(payload.get("longitude"), "longitude", -180.0, 180.0)
+        if lat == 0.0 and lng == 0.0:
+            raise KhataError("Valid non-zero latitude and longitude are required")
+
+    location_source = existing.get("location_source")
+    if "location_source" in payload and payload.get("location_source") is not None:
+        src = _text(payload.get("location_source"), "location_source", 20).lower()
+        if src not in {"gps", "manual"}:
+            raise KhataError("location_source must be 'gps' or 'manual'")
+        location_source = src
+    elif has_lat and has_lng and not location_source:
+        location_source = "manual"
+
+    timestamp = now_iso()
+    user_updates = {
+        "shop_address": shop_address,
+        "shop_address_details": new_details,
+        "updated_at": timestamp,
+        "location_updated_at": timestamp,
+    }
+    if new_details.get("city"):
+        user_updates["city_name"] = new_details["city"]
+    if lat is not None and lng is not None:
+        user_updates["latitude"] = lat
+        user_updates["longitude"] = lng
+    if location_source:
+        user_updates["location_source"] = location_source
+
+    user_ref.set(user_updates, merge=True)
+
+    item_updates = {
+        "vendor_shop_description": shop_address,
+        "vendor_address_details": new_details,
+        "updated_at": timestamp,
+    }
+    if lat is not None and lng is not None:
+        item_updates["vendor_latitude"] = lat
+        item_updates["vendor_longitude"] = lng
+    for item in col(SHOP_ITEMS).where(filter=FieldFilter("vendor_id", "==", g.user_id)).stream():
+        item.reference.set(item_updates, merge=True)
+
+    merged = {**existing, **user_updates}
+    return jsonify({"ok": True, **_shop_location_response(g.user_id, merged)})

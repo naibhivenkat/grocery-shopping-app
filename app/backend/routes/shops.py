@@ -76,6 +76,7 @@ def _with_vendor_profile(item: dict) -> dict:
             "vendor_latitude",
             "vendor_longitude",
             "vendor_shop_description",
+            "vendor_address_details",
             "vendor_owner_name",
         )
     )
@@ -100,6 +101,7 @@ def _with_vendor_profile(item: dict) -> dict:
     _fill_missing(enriched, "vendor_latitude", data.get("latitude"))
     _fill_missing(enriched, "vendor_longitude", data.get("longitude"))
     _fill_missing(enriched, "vendor_shop_description", data.get("shop_address"))
+    _fill_missing(enriched, "vendor_address_details", data.get("shop_address_details"))
     _fill_missing(enriched, "vendor_owner_name", data.get("full_name"))
     return enriched
 

@@ -9,8 +9,9 @@ from flask import Blueprint, g, jsonify, request
 from google.cloud.firestore_v1.base_query import FieldFilter
 
 from auth_utils import require_role
-from db import AUDIT_LOGS, KHATA_LEDGERS, KHATA_TRANSACTIONS, NOTIFICATIONS, USERS, col, db, doc, now_iso, to_dict
+from db import AUDIT_LOGS, CUSTOMER_ORDERS, KHATA_LEDGERS, KHATA_TRANSACTIONS, NOTIFICATIONS, USERS, col, db, doc, now_iso, to_dict
 from notification_delivery import notification_data, deliver_push
+from services.order_lifecycle import legacy_patch
 
 khata_bp = Blueprint("khata_v2", __name__)
 _MAX_PAISE = 1_000_000_000
@@ -219,6 +220,162 @@ def list_ledger_transactions(ledger_id):
     return jsonify(items)
 
 
+def _extract_txn_order_allocations_paise(txn_data):
+    allocs = txn_data.get("order_allocations")
+    if isinstance(allocs, dict) and allocs:
+        return {
+            oid: _money_paise(amt, allow_zero=True)
+            for oid, amt in allocs.items()
+            if oid
+        }
+    oid = txn_data.get("order_id")
+    if oid:
+        return {oid: _money_paise(txn_data.get("amount", 0), allow_zero=True)}
+    return {}
+
+
+def _parse_request_order_allocations_paise(payload, total_amount_paise):
+    raw_allocs = payload.get("order_allocations")
+    raw_order_id = payload.get("order_id")
+    if raw_allocs is None and raw_order_id is None:
+        return None
+    allocs = {}
+    if raw_allocs is not None:
+        if isinstance(raw_allocs, dict):
+            items = raw_allocs.items()
+        elif isinstance(raw_allocs, list):
+            items = [
+                (entry.get("order_id"), entry.get("amount"))
+                for entry in raw_allocs
+                if isinstance(entry, dict)
+            ]
+        else:
+            raise KhataError("order_allocations must be a mapping or list")
+        for oid, amt in items:
+            clean_oid = _identifier(oid, "order_id")
+            paise = _money_paise(amt)
+            allocs[clean_oid] = allocs.get(clean_oid, 0) + paise
+        if not allocs:
+            raise KhataError("order_allocations must not be empty")
+    else:
+        clean_oid = _identifier(raw_order_id, "order_id")
+        allocs[clean_oid] = total_amount_paise
+    if sum(allocs.values()) != total_amount_paise:
+        raise KhataError("Order payment allocations must equal total payment amount")
+    return allocs
+
+
+def _order_outstanding_paise(order_data):
+    total_paise = _money_paise(order_data.get("total_price", 0), allow_zero=True)
+    paid_paise = _money_paise(order_data.get("partial_amount_paid", 0), allow_zero=True)
+    return total_paise, paid_paise, max(total_paise - paid_paise, 0)
+
+
+@khata_bp.get("/khata/ledgers/<ledger_id>/orders")
+@require_role("vendor", "customer", "service")
+def list_ledger_orders(ledger_id):
+    ledger = _owned_ledger(ledger_id)
+    vendor_id = ledger.get("vendor_id")
+    customer_id = ledger.get("customer_id")
+    sort_by = (request.args.get("sort_by") or "newest").strip().lower()
+    if sort_by not in {
+        "newest",
+        "oldest",
+        "price_asc",
+        "price_desc",
+        "outstanding_desc",
+        "outstanding_asc",
+        "recently_updated",
+    }:
+        raise KhataError("Unsupported sort_by option")
+
+    order_map = {}
+    for snap in col(CUSTOMER_ORDERS).where(filter=FieldFilter("khata_ledger_id", "==", ledger_id)).stream():
+        order_map[snap.id] = to_dict(snap)
+    for snap in (
+        col(CUSTOMER_ORDERS)
+        .where(filter=FieldFilter("vendor_id", "==", vendor_id))
+        .where(filter=FieldFilter("customer_id", "==", customer_id))
+        .stream()
+    ):
+        if snap.id not in order_map:
+            data = to_dict(snap)
+            if data.get("payment_method") in {"khata", "credit"} or data.get("khata_credited_paise"):
+                order_map[snap.id] = data
+
+    txns = [
+        to_dict(d)
+        for d in col(KHATA_TRANSACTIONS).where(filter=FieldFilter("ledger_id", "==", ledger_id)).stream()
+    ]
+    pending_by_order = {}
+    confirmed_by_order = {}
+    latest_debit_status = {}
+    for txn in sorted(txns, key=lambda item: item.get("created_at") or ""):
+        if txn.get("type") not in {"debit", "settlement"}:
+            continue
+        status = txn.get("status")
+        for oid, paise in _extract_txn_order_allocations_paise(txn).items():
+            if status == "pending":
+                pending_by_order[oid] = pending_by_order.get(oid, 0) + paise
+            elif status == "confirmed":
+                confirmed_by_order[oid] = confirmed_by_order.get(oid, 0) + paise
+            latest_debit_status[oid] = status
+
+    results = []
+    for oid, order in order_map.items():
+        if order.get("status") in {"cancelled", "rejected", "removed"}:
+            continue
+        total_paise, paid_paise, remaining_paise = _order_outstanding_paise(order)
+        pending_paise = pending_by_order.get(oid, 0)
+        if remaining_paise == 0 or order.get("payment_status") == "paid":
+            khata_payment_status = "fully_settled"
+        elif pending_paise > 0:
+            khata_payment_status = "awaiting_vendor_confirmation"
+        elif paid_paise > 0:
+            khata_payment_status = "partially_settled"
+        elif latest_debit_status.get(oid) == "rejected":
+            khata_payment_status = "rejected"
+        else:
+            khata_payment_status = "unpaid"
+
+        results.append({
+            "uid": oid,
+            "order_id": oid,
+            "order_reference": order.get("order_reference") or oid,
+            "batch_id": order.get("batch_id"),
+            "item_name": order.get("item_name") or order.get("product_name") or "Order",
+            "quantity": order.get("quantity", 1),
+            "status": order.get("status") or "pending",
+            "payment_method": order.get("payment_method") or "khata",
+            "payment_status": order.get("payment_status") or "pending",
+            "khata_payment_status": khata_payment_status,
+            "total_price": total_paise / 100,
+            "partial_amount_paid": paid_paise / 100,
+            "due_amount": remaining_paise / 100,
+            "outstanding_amount": remaining_paise / 100,
+            "pending_payment_amount": pending_paise / 100,
+            "confirmed_payment_amount": confirmed_by_order.get(oid, 0) / 100,
+            "created_at": order.get("created_at") or "",
+            "updated_at": order.get("updated_at") or order.get("created_at") or "",
+        })
+
+    if sort_by == "oldest":
+        results.sort(key=lambda item: item["created_at"])
+    elif sort_by == "price_asc":
+        results.sort(key=lambda item: (item["total_price"], item["created_at"]))
+    elif sort_by == "price_desc":
+        results.sort(key=lambda item: (-item["total_price"], item["created_at"]))
+    elif sort_by == "outstanding_desc":
+        results.sort(key=lambda item: (-item["outstanding_amount"], item["created_at"]))
+    elif sort_by == "outstanding_asc":
+        results.sort(key=lambda item: (item["outstanding_amount"], item["created_at"]))
+    elif sort_by == "recently_updated":
+        results.sort(key=lambda item: item["updated_at"], reverse=True)
+    else:
+        results.sort(key=lambda item: item["created_at"], reverse=True)
+    return jsonify(results)
+
+
 def _manual_confirmed_entry(entry, ledger):
     return (entry.get("status") == "confirmed"
             and entry.get("recorded_by") == ledger.get("vendor_id")
@@ -311,6 +468,9 @@ def record_transaction():
     description = _text(payload.get("description"), "description", 1000)
     payment_method = _text(payload.get("payment_method"), "payment_method", 40) or None
     payment_reference = _text(payload.get("payment_reference"), "payment_reference", 200) or None
+    requested_allocs = _parse_request_order_allocations_paise(payload, amount)
+    if requested_allocs is not None and txn_type not in {"debit", "settlement"}:
+        raise KhataError("Order allocations apply only to Khata payment transactions")
     ledger_ref, txn_ref = doc(KHATA_LEDGERS, ledger_id), _idempotency_ref(ledger_id, payload)
     notification_ref = col(NOTIFICATIONS).document()
 
@@ -331,6 +491,11 @@ def record_transaction():
                 "customer_id": ledger.get("customer_id"), "type": txn_type, "amount": amount / 100,
                 "description": description, "payment_method": payment_method, "recorded_by": g.user_id,
                 "payment_reference": payment_reference}
+        if requested_allocs is not None:
+            sorted_oids = sorted(requested_allocs)
+            data["order_id"] = sorted_oids[0] if len(sorted_oids) == 1 else None
+            data["order_ids"] = sorted_oids
+            data["order_allocations"] = {oid: paise / 100 for oid, paise in sorted(requested_allocs.items())}
         if previous.exists:
             existing = previous.to_dict() or {}
             if any(existing.get(key) != value for key, value in data.items()):
@@ -338,14 +503,46 @@ def record_transaction():
             return {**existing, "uid": txn_ref.id}, 200, None
         balance = _money_paise(ledger.get("balance", 0), allow_zero=True)
         pending = 0
+        entries = []
+        if not is_vendor or requested_allocs is not None:
+            entries = list(transaction.get(col(KHATA_TRANSACTIONS).where(filter=FieldFilter("ledger_id", "==", ledger_id))))
         if not is_vendor:
             if ledger.get("status") != "active":
                 raise KhataError("This ledger is not active", 409)
-            entries = transaction.get(col(KHATA_TRANSACTIONS).where(filter=FieldFilter("ledger_id", "==", ledger_id)))
             pending = sum(_money_paise((entry.to_dict() or {}).get("amount")) for entry in entries
                           if (entry.to_dict() or {}).get("status") == "pending")
             if amount + pending > balance:
                 raise KhataError("Payment requests exceed outstanding balance")
+        order_targets = []
+        if requested_allocs is not None:
+            pending_by_order = {}
+            for entry in entries:
+                e_data = entry.to_dict() or {}
+                if e_data.get("status") != "pending" or e_data.get("type") not in {"debit", "settlement"}:
+                    continue
+                for e_oid, e_paise in _extract_txn_order_allocations_paise(e_data).items():
+                    pending_by_order[e_oid] = pending_by_order.get(e_oid, 0) + e_paise
+            order_refs = []
+            for oid, alloc_paise in sorted(requested_allocs.items()):
+                o_ref = doc(CUSTOMER_ORDERS, oid)
+                o_snap = o_ref.get(transaction=transaction)
+                if not o_snap.exists:
+                    raise KhataError(f"Order {oid} not found", 404)
+                o_data = o_snap.to_dict() or {}
+                if o_data.get("vendor_id") != ledger.get("vendor_id") or o_data.get("customer_id") != ledger.get("customer_id"):
+                    raise KhataError("Order does not belong to this Khata ledger", 403)
+                if o_data.get("status") in {"cancelled", "rejected", "removed"}:
+                    raise KhataError("Cancelled or rejected order cannot be settled", 409)
+                total_paise, paid_paise, remaining_paise = _order_outstanding_paise(o_data)
+                if remaining_paise <= 0 or o_data.get("payment_status") == "paid":
+                    raise KhataError(f"Order {o_data.get('order_reference') or oid} has no outstanding balance", 409)
+                pending_for_order = pending_by_order.get(oid, 0) if not is_vendor else 0
+                if alloc_paise + pending_for_order > remaining_paise:
+                    raise KhataError("Payment exceeds order outstanding balance", 409)
+                order_targets.append((o_ref, o_data, total_paise, paid_paise, alloc_paise))
+                order_refs.append(o_data.get("order_reference") or oid)
+            if len(order_refs) == 1:
+                data["order_reference"] = order_refs[0]
         updated = balance + amount if txn_type == "credit" else balance - amount
         if updated < 0:
             raise KhataError("Payment exceeds outstanding balance")
@@ -366,6 +563,16 @@ def record_transaction():
         transaction.set(txn_ref, data)
         if is_vendor:
             transaction.set(ledger_ref, {"balance": updated / 100, "status": "active", "updated_at": timestamp}, merge=True)
+            for o_ref, o_data, total_paise, paid_paise, alloc_paise in order_targets:
+                new_paid = paid_paise + alloc_paise
+                new_due = max(total_paise - new_paid, 0)
+                transaction.update(o_ref, legacy_patch(o_data, {
+                    "partial_amount_paid": new_paid / 100,
+                    "due_amount": new_due / 100,
+                    "payment_status": "paid" if new_due == 0 else "partially_paid",
+                    "khata_last_payment_status": "fully_settled" if new_due == 0 else "partially_settled",
+                    "updated_at": timestamp,
+                }))
         else:
             # All pending submissions write the same ledger document as well,
             # forcing retries to re-read pending totals under concurrent requests.
@@ -413,6 +620,21 @@ def _moderate_payment(transaction_id, approve):
         balance = _money_paise(ledger.get("balance", 0), allow_zero=True)
         if approve and amount > balance:
             raise KhataError("Payment exceeds current outstanding balance", 409)
+        order_targets = []
+        if approve:
+            alloc_paise_map = _extract_txn_order_allocations_paise(payment)
+            for oid, alloc_paise in sorted(alloc_paise_map.items()):
+                o_ref = doc(CUSTOMER_ORDERS, oid)
+                o_snap = o_ref.get(transaction=tx)
+                if not o_snap.exists:
+                    raise KhataError(f"Order {oid} not found", 404)
+                o_data = o_snap.to_dict() or {}
+                if o_data.get("vendor_id") != ledger.get("vendor_id") or o_data.get("customer_id") != ledger.get("customer_id"):
+                    raise KhataError("Order does not belong to this Khata ledger", 403)
+                total_paise, paid_paise, remaining_paise = _order_outstanding_paise(o_data)
+                if alloc_paise > remaining_paise:
+                    raise KhataError("Payment exceeds current order outstanding balance", 409)
+                order_targets.append((o_ref, o_data, total_paise, paid_paise, alloc_paise))
         timestamp = now_iso()
         new_bal = balance - amount
         changes = {"status": wanted, "reviewed_by": g.user_id, "reviewed_at": timestamp}
@@ -423,6 +645,16 @@ def _moderate_payment(transaction_id, approve):
         tx.set(txn_ref, changes, merge=True)
         if approve:
             tx.set(ledger_ref, {"balance": new_bal / 100, "status": "active", "updated_at": timestamp}, merge=True)
+            for o_ref, o_data, total_paise, paid_paise, alloc_paise in order_targets:
+                new_paid = paid_paise + alloc_paise
+                new_due = max(total_paise - new_paid, 0)
+                tx.update(o_ref, legacy_patch(o_data, {
+                    "partial_amount_paid": new_paid / 100,
+                    "due_amount": new_due / 100,
+                    "payment_status": "paid" if new_due == 0 else "partially_paid",
+                    "khata_last_payment_status": "vendor_confirmed" if new_due == 0 else "partially_settled",
+                    "updated_at": timestamp,
+                }))
         event = notification_data(ledger["customer_id"], "khata_payment_approved" if approve else "khata_payment_rejected",
             "Payment approved" if approve else "Payment rejected", f"INR {amount / 100:.2f}", ledger_ref.id)
         tx.set(notification_ref, event)
