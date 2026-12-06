@@ -53,6 +53,35 @@ def allocate_equal_paise(amount_paise: int, order_dues: list[tuple[str, int]]) -
     return {oid: amt for oid, amt in allocations.items() if amt > 0}
 
 
+def allocate_fifo_paise(amount_paise: int, order_dues: list[tuple[str, int]]) -> dict[str, int]:
+    """Distribute [amount_paise] sequentially (FIFO: oldest-first) across [order_dues].
+
+    - [order_dues] must be ordered oldest-outstanding-order first: [(order_id, due_paise), ...].
+    - Settles each order in sequence until [amount_paise] is exhausted.
+    - Raises ValueError if amount_paise <= 0, order_dues has no positive dues, or
+      amount_paise exceeds total due across [order_dues].
+    """
+    if amount_paise <= 0:
+        raise ValueError("Payment amount must be positive")
+    eligible = [(oid, due) for oid, due in order_dues if due > 0]
+    if not eligible:
+        raise ValueError("No eligible pending orders selected for allocation")
+    total_due = sum(due for _, due in eligible)
+    if amount_paise > total_due:
+        raise ValueError("Payment exceeds selected orders' outstanding balance")
+
+    allocations: dict[str, int] = {}
+    remaining = amount_paise
+    for oid, due in eligible:
+        if remaining <= 0:
+            break
+        take = min(remaining, due)
+        if take > 0:
+            allocations[oid] = take
+            remaining -= take
+    return allocations
+
+
 def find_unambiguous_reconciliations(
     unpaid_orders: list[tuple[str, int]],
     unlinked_confirmed_txns: list[tuple[str, int]],

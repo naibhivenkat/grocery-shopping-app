@@ -11,7 +11,7 @@ from google.cloud.firestore_v1.base_query import FieldFilter
 from auth_utils import require_role
 from db import AUDIT_LOGS, CUSTOMER_ORDERS, KHATA_LEDGERS, KHATA_TRANSACTIONS, NOTIFICATIONS, USERS, col, db, doc, now_iso, to_dict
 from notification_delivery import notification_data, deliver_push
-from services.khata_allocation import allocate_equal_paise, find_unambiguous_reconciliations
+from services.khata_allocation import allocate_equal_paise, allocate_fifo_paise, find_unambiguous_reconciliations
 from services.order_lifecycle import legacy_patch
 
 khata_bp = Blueprint("khata_v2", __name__)
@@ -138,6 +138,80 @@ def _owned_ledger(ledger_id):
     return ledger
 
 
+def _with_reconciliation_summary(ledger):
+    """Attach a non-mutating reconciliation breakdown comparing ledger balance vs order dues."""
+    ledger_id = ledger.get("uid") or ledger.get("id")
+    if not ledger_id:
+        return ledger
+    vendor_id = ledger.get("vendor_id")
+    customer_id = ledger.get("customer_id")
+
+    seen_orders = {}
+    for snap in col(CUSTOMER_ORDERS).where(filter=FieldFilter("khata_ledger_id", "==", ledger_id)).stream():
+        seen_orders[snap.id] = to_dict(snap)
+    if vendor_id and customer_id:
+        for snap in (
+            col(CUSTOMER_ORDERS)
+            .where(filter=FieldFilter("vendor_id", "==", vendor_id))
+            .where(filter=FieldFilter("customer_id", "==", customer_id))
+            .stream()
+        ):
+            if snap.id not in seen_orders:
+                data = to_dict(snap)
+                if data.get("payment_method") in {"khata", "credit"} or data.get("khata_credited_paise"):
+                    seen_orders[snap.id] = data
+
+    orders_outstanding_paise = 0
+    for o in seen_orders.values():
+        if o.get("status") in {"cancelled", "rejected", "removed"}:
+            continue
+        _, _, rem_p = _order_outstanding_paise(o)
+        orders_outstanding_paise += rem_p
+
+    unallocated_payments_paise = 0
+    non_order_adjustments_paise = 0
+    pending_payments_paise = 0
+    unlinked_payment_count = 0
+    for snap in col(KHATA_TRANSACTIONS).where(filter=FieldFilter("ledger_id", "==", ledger_id)).stream():
+        t = snap.to_dict() or {}
+        t_type = t.get("type")
+        t_status = t.get("status")
+        amt_p = _money_paise(t.get("amount", 0), allow_zero=True)
+        has_alloc = bool(_extract_txn_order_allocations_paise(t))
+        if t_status == "pending" and t_type in {"debit", "settlement"}:
+            pending_payments_paise += amt_p
+        elif t_status == "confirmed" and t_type in {"debit", "settlement"} and not has_alloc:
+            unallocated_payments_paise += amt_p
+            if amt_p > 0:
+                unlinked_payment_count += 1
+        elif t_status == "confirmed" and t_type == "credit" and not has_alloc:
+            non_order_adjustments_paise += amt_p
+
+    raw_balance = float(ledger.get("balance") or 0)
+    ledger_balance_paise = int(round(raw_balance * 100))
+    expected_paise = orders_outstanding_paise - unallocated_payments_paise + non_order_adjustments_paise
+    discrepancy_paise = ledger_balance_paise - expected_paise
+    gap_paise = orders_outstanding_paise - ledger_balance_paise
+    reconciliation_required = (
+        (unallocated_payments_paise > 0 and orders_outstanding_paise > 0)
+        or (gap_paise != 0 and unallocated_payments_paise > 0)
+        or discrepancy_paise != 0
+    )
+    ledger["reconciliation_summary"] = {
+        "orders_outstanding_total": orders_outstanding_paise / 100,
+        "unallocated_payments_total": unallocated_payments_paise / 100,
+        "non_order_adjustments_total": non_order_adjustments_paise / 100,
+        "pending_payments_total": pending_payments_paise / 100,
+        "ledger_balance": ledger_balance_paise / 100,
+        "reconciled_payable_total": max(expected_paise, 0) / 100,
+        "balance_discrepancy": discrepancy_paise / 100,
+        "orders_vs_ledger_gap": gap_paise / 100,
+        "unlinked_payment_count": unlinked_payment_count,
+        "reconciliation_required": reconciliation_required,
+    }
+    return ledger
+
+
 @khata_bp.get("/khata/ledgers")
 @require_role("vendor", "customer", "service")
 def list_ledgers():
@@ -145,7 +219,7 @@ def list_ledgers():
     selected = {}
     for field in fields:
         for snapshot in col(KHATA_LEDGERS).where(filter=FieldFilter(field, "==", g.user_id)).stream():
-            selected[snapshot.id] = _with_party_names(to_dict(snapshot))
+            selected[snapshot.id] = _with_reconciliation_summary(_with_party_names(to_dict(snapshot)))
     items = list(selected.values())
     items.sort(key=lambda item: item.get("updated_at") or "", reverse=True)
     return jsonify(items)
@@ -154,7 +228,7 @@ def list_ledgers():
 @khata_bp.get("/khata/ledgers/<ledger_id>")
 @require_role("vendor", "customer", "service")
 def get_ledger(ledger_id):
-    return jsonify(_with_party_names(_owned_ledger(ledger_id)))
+    return jsonify(_with_reconciliation_summary(_with_party_names(_owned_ledger(ledger_id))))
 
 
 @khata_bp.post("/khata/ledgers")
@@ -518,7 +592,11 @@ def record_transaction():
         if not isinstance(raw_equal_order_ids, list) or not raw_equal_order_ids:
             raise KhataError("order_ids must be a non-empty list")
         equal_order_ids = [_identifier(oid, "order_id") for oid in raw_equal_order_ids]
-    if (requested_allocs is not None or equal_order_ids is not None) and txn_type not in {"debit", "settlement"}:
+    allocation_mode = payload.get("allocation_mode")
+    if allocation_mode is not None and (not isinstance(allocation_mode, str) or allocation_mode not in {"fifo", "equal"}):
+        raise KhataError("allocation_mode must be 'fifo' or 'equal'")
+    use_fifo = requested_allocs is None and equal_order_ids is None and allocation_mode == "fifo"
+    if (requested_allocs is not None or equal_order_ids is not None or use_fifo) and txn_type not in {"debit", "settlement"}:
         raise KhataError("Order allocations apply only to Khata payment transactions")
     ledger_ref, txn_ref = doc(KHATA_LEDGERS, ledger_id), _idempotency_ref(ledger_id, payload)
     notification_ref = col(NOTIFICATIONS).document()
@@ -579,7 +657,7 @@ def record_transaction():
         balance = _money_paise(ledger.get("balance", 0), allow_zero=True)
         pending = 0
         entries = []
-        if not is_vendor or active_allocs is not None:
+        if not is_vendor or active_allocs is not None or use_fifo:
             entries = list(transaction.get(col(KHATA_TRANSACTIONS).where(filter=FieldFilter("ledger_id", "==", ledger_id))))
         if not is_vendor:
             if ledger.get("status") != "active":
@@ -588,15 +666,49 @@ def record_transaction():
                           if (entry.to_dict() or {}).get("status") == "pending")
             if amount + pending > balance:
                 raise KhataError("Payment requests exceed outstanding balance")
+        pending_by_order = {}
+        for entry in entries:
+            e_data = entry.to_dict() or {}
+            if e_data.get("status") != "pending" or e_data.get("type") not in {"debit", "settlement"}:
+                continue
+            for e_oid, e_paise in _extract_txn_order_allocations_paise(e_data).items():
+                pending_by_order[e_oid] = pending_by_order.get(e_oid, 0) + e_paise
+        if use_fifo:
+            fifo_snaps = {}
+            for s in transaction.get(col(CUSTOMER_ORDERS).where(filter=FieldFilter("khata_ledger_id", "==", ledger_id))):
+                fifo_snaps[s.id] = s
+            for s in transaction.get(
+                col(CUSTOMER_ORDERS)
+                .where(filter=FieldFilter("vendor_id", "==", ledger.get("vendor_id")))
+                .where(filter=FieldFilter("customer_id", "==", ledger.get("customer_id")))
+            ):
+                if s.id not in fifo_snaps:
+                    d = s.to_dict() or {}
+                    if d.get("payment_method") in {"khata", "credit"} or d.get("khata_credited_paise"):
+                        fifo_snaps[s.id] = s
+            fifo_candidates = []
+            for oid, s in sorted(
+                fifo_snaps.items(),
+                key=lambda item: ((item[1].to_dict() or {}).get("created_at") or "", item[0]),
+            ):
+                o_data = s.to_dict() or {}
+                if o_data.get("status") in {"cancelled", "rejected", "removed"}:
+                    continue
+                _, _, rem_paise = _order_outstanding_paise(o_data)
+                avail_paise = max(rem_paise - (pending_by_order.get(oid, 0) if not is_vendor else 0), 0)
+                if avail_paise > 0 and o_data.get("payment_status") != "paid":
+                    fifo_candidates.append((oid, avail_paise))
+            try:
+                active_allocs = allocate_fifo_paise(amount, fifo_candidates)
+            except ValueError as err:
+                raise KhataError(str(err), 409) from err
+            sorted_oids = sorted(active_allocs)
+            data["order_id"] = sorted_oids[0] if len(sorted_oids) == 1 else None
+            data["order_ids"] = sorted_oids
+            data["order_allocations"] = {oid: paise / 100 for oid, paise in sorted(active_allocs.items())}
+            data["allocation_status"] = "multi_order" if len(sorted_oids) > 1 else "linked"
         order_targets = []
         if active_allocs is not None:
-            pending_by_order = {}
-            for entry in entries:
-                e_data = entry.to_dict() or {}
-                if e_data.get("status") != "pending" or e_data.get("type") not in {"debit", "settlement"}:
-                    continue
-                for e_oid, e_paise in _extract_txn_order_allocations_paise(e_data).items():
-                    pending_by_order[e_oid] = pending_by_order.get(e_oid, 0) + e_paise
             order_refs = []
             for oid, alloc_paise in sorted(active_allocs.items()):
                 o_ref = doc(CUSTOMER_ORDERS, oid)

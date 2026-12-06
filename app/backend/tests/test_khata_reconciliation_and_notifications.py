@@ -725,3 +725,124 @@ class KhataReconciliationAndNotificationsTest(unittest.TestCase):
             self.assertNotIn("vendor_longitude", bad)
             self.assertNotIn("vendor_rating", bad)
             self.assertEqual(bad["vendor_formatted_address"], "Main Bazaar")
+
+    def test_fifo_allocation_settles_oldest_order_then_partially_pays_next(self):
+        self.store.data[(storage.KHATA_LEDGERS, self.ledger_id)]["balance"] = 800.0
+        self.store.data[(storage.CUSTOMER_ORDERS, "ord_fifo_1")] = {
+            "vendor_id": "vendor1",
+            "customer_id": "cust1",
+            "khata_ledger_id": self.ledger_id,
+            "order_reference": "ORD-FIFO-1",
+            "item_name": "Rice 10kg",
+            "total_price": 400.0,
+            "partial_amount_paid": 0.0,
+            "due_amount": 400.0,
+            "payment_method": "khata",
+            "payment_status": "pending",
+            "status": "delivered",
+            "created_at": "2026-12-01T10:00:00Z",
+        }
+        self.store.data[(storage.CUSTOMER_ORDERS, "ord_fifo_2")] = {
+            "vendor_id": "vendor1",
+            "customer_id": "cust1",
+            "khata_ledger_id": self.ledger_id,
+            "order_reference": "ORD-FIFO-2",
+            "item_name": "Oil 2L",
+            "total_price": 400.0,
+            "partial_amount_paid": 0.0,
+            "due_amount": 400.0,
+            "payment_method": "khata",
+            "payment_status": "pending",
+            "status": "delivered",
+            "created_at": "2026-12-02T10:00:00Z",
+        }
+
+        # Payment 1: 400 via FIFO settles oldest order ord_fifo_1 completely.
+        r1 = self.client.post(
+            "/khata/transactions",
+            json={
+                "ledger_id": self.ledger_id,
+                "type": "debit",
+                "amount": 400.0,
+                "description": "Cash payment 1",
+                "payment_method": "cash",
+                "allocation_mode": "fifo",
+            },
+            headers={**self._headers("vendor1"), "Idempotency-Key": "fifo-1"},
+        )
+        self.assertEqual(r1.status_code, 201)
+        b1 = r1.get_json()
+        self.assertEqual(b1["order_allocations"], {"ord_fifo_1": 400.0})
+        self.assertEqual(self.store.data[(storage.CUSTOMER_ORDERS, "ord_fifo_1")]["due_amount"], 0.0)
+        self.assertEqual(self.store.data[(storage.CUSTOMER_ORDERS, "ord_fifo_1")]["payment_status"], "paid")
+        self.assertEqual(self.store.data[(storage.CUSTOMER_ORDERS, "ord_fifo_2")]["due_amount"], 400.0)
+
+        # Payment 2: 150 via FIFO partially pays ord_fifo_2 leaving 250 due.
+        r2 = self.client.post(
+            "/khata/transactions",
+            json={
+                "ledger_id": self.ledger_id,
+                "type": "debit",
+                "amount": 150.0,
+                "description": "Cash payment 2",
+                "payment_method": "cash",
+                "allocation_mode": "fifo",
+            },
+            headers={**self._headers("vendor1"), "Idempotency-Key": "fifo-2"},
+        )
+        self.assertEqual(r2.status_code, 201)
+        b2 = r2.get_json()
+        self.assertEqual(b2["order_allocations"], {"ord_fifo_2": 150.0})
+        self.assertEqual(self.store.data[(storage.CUSTOMER_ORDERS, "ord_fifo_2")]["partial_amount_paid"], 150.0)
+        self.assertEqual(self.store.data[(storage.CUSTOMER_ORDERS, "ord_fifo_2")]["due_amount"], 250.0)
+        self.assertEqual(self.store.data[(storage.KHATA_LEDGERS, self.ledger_id)]["balance"], 250.0)
+
+    def test_ledger_reconciliation_summary_exposes_unlinked_payments(self):
+        self.store.data[(storage.KHATA_LEDGERS, self.ledger_id)]["balance"] = 37.50
+        for oid, amt in [("ord_a", 800.0), ("ord_b", 70.0), ("ord_c", 117.45)]:
+            self.store.data[(storage.CUSTOMER_ORDERS, oid)] = {
+                "vendor_id": "vendor1",
+                "customer_id": "cust1",
+                "khata_ledger_id": self.ledger_id,
+                "order_reference": oid.upper(),
+                "total_price": amt,
+                "partial_amount_paid": 0.0,
+                "due_amount": amt,
+                "payment_method": "khata",
+                "payment_status": "pending",
+                "status": "delivered",
+                "created_at": "2026-12-01T10:00:00Z",
+            }
+        self.store.data[(storage.KHATA_TRANSACTIONS, "unlinked_949")] = {
+            "ledger_id": self.ledger_id,
+            "vendor_id": "vendor1",
+            "customer_id": "cust1",
+            "type": "debit",
+            "amount": 949.95,
+            "payment_method": "cash",
+            "status": "confirmed",
+            "description": "Legacy cash payment",
+            "created_at": "2026-12-02T10:00:00Z",
+        }
+
+        res = self.client.get(
+            f"/khata/ledgers/{self.ledger_id}",
+            headers=self._headers("vendor1"),
+        )
+        self.assertEqual(res.status_code, 200)
+        summary = res.get_json()["reconciliation_summary"]
+        self.assertEqual(summary["orders_outstanding_total"], 987.45)
+        self.assertEqual(summary["unallocated_payments_total"], 949.95)
+        self.assertEqual(summary["ledger_balance"], 37.5)
+        self.assertEqual(summary["reconciled_payable_total"], 37.5)
+        self.assertEqual(summary["balance_discrepancy"], 0.0)
+        self.assertTrue(summary["reconciliation_required"])
+        self.assertEqual(summary["unlinked_payment_count"], 1)
+
+        # Ambiguous mismatch must not guess order allocations during reconcile.
+        rec = self.client.post(
+            f"/khata/ledgers/{self.ledger_id}/reconcile",
+            headers=self._headers("vendor1"),
+        )
+        self.assertEqual(rec.status_code, 200)
+        self.assertEqual(rec.get_json()["ambiguous_unlinked_transactions"], ["unlinked_949"])
