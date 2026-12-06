@@ -1408,7 +1408,8 @@ def decide_khata_order_request(request_id):
         if ledger_exists and ledger_data.get("status") not in {None, "active", "settled"}:
             raise KhataError("Customer Khata ledger is not active", 409)
         debt = sum(_money_paise(o_data.get("total_price"), allow_zero=True) for _, o_data in orders)
-        current_bal = _money_paise(ledger_data.get("balance", 0), allow_zero=True) if ledger_exists else 0
+        current_bal = int(round(float(ledger_data.get("balance") or 0) * 100)) if ledger_exists else 0
+        advance_remaining = max(-current_bal, 0)
         new_bal = current_bal + debt
         if new_bal > _MAX_PAISE:
             raise KhataError("Khata balance exceeds supported limit", 409)
@@ -1437,8 +1438,11 @@ def decide_khata_order_request(request_id):
         batch_id = req_data.get("batch_id") or clean_req_id
         for o_ref, o_data in orders:
             line_paise = _money_paise(o_data.get("total_price"), allow_zero=True)
+            applied_advance = min(advance_remaining, line_paise)
+            advance_remaining -= applied_advance
+            next_due = max(line_paise - applied_advance, 0)
             lifecycle_state, next_status = transition(project(o_data), "accept")
-            tx.update(o_ref, legacy_patch(o_data, {
+            patch_fields = {
                 "khata_approval_status": "accepted",
                 "status": next_status,
                 "lifecycle": lifecycle_state,
@@ -1447,7 +1451,13 @@ def decide_khata_order_request(request_id):
                 "approved_at": timestamp,
                 "approved_by": g.user_id,
                 "updated_at": timestamp,
-            }))
+            }
+            if applied_advance > 0:
+                patch_fields["partial_amount_paid"] = applied_advance / 100
+                patch_fields["due_amount"] = next_due / 100
+                patch_fields["payment_status"] = "paid" if next_due == 0 else "partially_paid"
+                patch_fields["khata_last_payment_status"] = "fully_settled" if next_due == 0 else "partially_settled"
+            tx.update(o_ref, legacy_patch(o_data, patch_fields))
             if line_paise > 0:
                 tx.create(doc(KHATA_TRANSACTIONS, f"order_{o_ref.id}"), {
                     "ledger_id": ledger_ref.id,

@@ -11,7 +11,12 @@ from google.cloud.firestore_v1.base_query import FieldFilter
 from auth_utils import require_role
 from db import AUDIT_LOGS, CUSTOMER_ORDERS, KHATA_LEDGERS, KHATA_TRANSACTIONS, NOTIFICATIONS, USERS, col, db, doc, now_iso, to_dict
 from notification_delivery import notification_data, deliver_push
-from services.khata_allocation import allocate_equal_paise, allocate_fifo_paise, find_unambiguous_reconciliations
+from services.khata_allocation import (
+    allocate_equal_paise,
+    allocate_fifo_paise,
+    allocate_fifo_with_excess_paise,
+    find_unambiguous_reconciliations,
+)
 from services.order_lifecycle import legacy_patch
 
 khata_bp = Blueprint("khata_v2", __name__)
@@ -138,6 +143,21 @@ def _owned_ledger(ledger_id):
     return ledger
 
 
+def _signed_paise(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float, str, Decimal)):
+        raise KhataError("Amount must be a number")
+    try:
+        dec = Decimal(str(value).strip())
+    except InvalidOperation as err:
+        raise KhataError("Amount must be a valid number") from err
+    if not dec.is_finite() or dec != dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP):
+        raise KhataError("Amount may have at most two decimal places")
+    paise = int(dec * 100)
+    if abs(paise) > _MAX_PAISE:
+        raise KhataError("Amount exceeds supported limit")
+    return paise
+
+
 def _with_reconciliation_summary(ledger):
     """Attach a non-mutating reconciliation breakdown comparing ledger balance vs order dues."""
     ledger_id = ledger.get("uid") or ledger.get("id")
@@ -168,7 +188,9 @@ def _with_reconciliation_summary(ledger):
         _, _, rem_p = _order_outstanding_paise(o)
         orders_outstanding_paise += rem_p
 
+    valid_allocated_payments_paise = 0
     unallocated_payments_paise = 0
+    excess_advance_payments_paise = 0
     non_order_adjustments_paise = 0
     pending_payments_paise = 0
     unlinked_payment_count = 0
@@ -177,32 +199,51 @@ def _with_reconciliation_summary(ledger):
         t_type = t.get("type")
         t_status = t.get("status")
         amt_p = _money_paise(t.get("amount", 0), allow_zero=True)
-        has_alloc = bool(_extract_txn_order_allocations_paise(t))
+        allocs_p = _extract_txn_order_allocations_paise(t)
+        alloc_sum_p = sum(allocs_p.values())
+        has_alloc = alloc_sum_p > 0
         if t_status == "pending" and t_type in {"debit", "settlement"}:
             pending_payments_paise += amt_p
-        elif t_status == "confirmed" and t_type in {"debit", "settlement"} and not has_alloc:
-            unallocated_payments_paise += amt_p
-            if amt_p > 0:
-                unlinked_payment_count += 1
-        elif t_status == "confirmed" and t_type == "credit" and not has_alloc:
+        elif t_status == "confirmed" and t_type in {"debit", "settlement"}:
+            if has_alloc:
+                valid_allocated_payments_paise += alloc_sum_p
+                excess_part_p = max(amt_p - alloc_sum_p, 0)
+                if excess_part_p > 0:
+                    excess_advance_payments_paise += excess_part_p
+            elif t.get("is_advance_credit"):
+                excess_advance_payments_paise += amt_p
+            else:
+                unallocated_payments_paise += amt_p
+                if amt_p > 0:
+                    unlinked_payment_count += 1
+        elif t_status == "confirmed" and t_type == "credit" and not has_alloc and not t.get("order_id"):
             non_order_adjustments_paise += amt_p
 
-    raw_balance = float(ledger.get("balance") or 0)
-    ledger_balance_paise = int(round(raw_balance * 100))
-    expected_paise = orders_outstanding_paise - unallocated_payments_paise + non_order_adjustments_paise
+    ledger_balance_paise = _signed_paise(ledger.get("balance", 0))
+    advance_credit_paise = abs(min(ledger_balance_paise, 0))
+    net_payable_paise = max(ledger_balance_paise, 0)
+    expected_paise = (
+        orders_outstanding_paise
+        - unallocated_payments_paise
+        - excess_advance_payments_paise
+        + non_order_adjustments_paise
+    )
     discrepancy_paise = ledger_balance_paise - expected_paise
     gap_paise = orders_outstanding_paise - ledger_balance_paise
     reconciliation_required = (
         (unallocated_payments_paise > 0 and orders_outstanding_paise > 0)
-        or (gap_paise != 0 and unallocated_payments_paise > 0)
         or discrepancy_paise != 0
     )
     ledger["reconciliation_summary"] = {
         "orders_outstanding_total": orders_outstanding_paise / 100,
+        "valid_allocated_payments_total": valid_allocated_payments_paise / 100,
         "unallocated_payments_total": unallocated_payments_paise / 100,
+        "excess_advance_payments_total": excess_advance_payments_paise / 100,
+        "advance_credit_total": advance_credit_paise / 100,
         "non_order_adjustments_total": non_order_adjustments_paise / 100,
         "pending_payments_total": pending_payments_paise / 100,
         "ledger_balance": ledger_balance_paise / 100,
+        "net_payable": net_payable_paise / 100,
         "reconciled_payable_total": max(expected_paise, 0) / 100,
         "balance_discrepancy": discrepancy_paise / 100,
         "orders_vs_ledger_gap": gap_paise / 100,
@@ -305,14 +346,23 @@ def list_ledger_transactions(ledger_id):
     items = [to_dict(d) for d in col(KHATA_TRANSACTIONS).where(filter=FieldFilter("ledger_id", "==", ledger_id)).stream()]
     for item in items:
         item["can_void"] = g.user_id == vendor_id and _manual_confirmed_entry(item, ledger)
+        amt_p = _money_paise(item.get("amount", 0), allow_zero=True)
         allocs_paise = _extract_txn_order_allocations_paise(item)
         if allocs_paise:
             sorted_oids = sorted(allocs_paise)
+            alloc_sum_p = sum(allocs_paise.values())
+            excess_p = max(amt_p - alloc_sum_p, 0)
             item["order_ids"] = sorted_oids
             item["order_allocations"] = {oid: paise / 100 for oid, paise in sorted(allocs_paise.items())}
             if not item.get("order_id") and len(sorted_oids) == 1:
                 item["order_id"] = sorted_oids[0]
-            item["allocation_status"] = "multi_order" if len(sorted_oids) > 1 else "linked"
+            item["allocated_amount"] = alloc_sum_p / 100
+            item["excess_amount"] = excess_p / 100
+            item["allocation_status"] = (
+                "allocated_with_advance"
+                if excess_p > 0
+                else ("multi_order" if len(sorted_oids) > 1 else "linked")
+            )
             summaries = []
             for oid in sorted_oids:
                 o = order_map.get(oid) or {}
@@ -331,7 +381,10 @@ def list_ledger_transactions(ledger_id):
             if not item.get("order_reference") and len(summaries) == 1:
                 item["order_reference"] = summaries[0]["order_reference"]
         else:
-            item["allocation_status"] = "unlinked"
+            item["allocated_amount"] = 0.0
+            is_adv = bool(item.get("is_advance_credit"))
+            item["excess_amount"] = (amt_p / 100) if is_adv else 0.0
+            item["allocation_status"] = "advance_credit" if is_adv else "unlinked"
             item["order_summaries"] = []
     items.sort(key=lambda item: item.get("created_at") or "")
     return jsonify(items)
@@ -595,6 +648,9 @@ def record_transaction():
     allocation_mode = payload.get("allocation_mode")
     if allocation_mode is not None and (not isinstance(allocation_mode, str) or allocation_mode not in {"fifo", "equal"}):
         raise KhataError("allocation_mode must be 'fifo' or 'equal'")
+    allow_excess = bool(payload.get("allow_excess", False))
+    if allow_excess and txn_type not in {"debit", "settlement"}:
+        raise KhataError("Excess advance credit applies only to Khata payment transactions")
     use_fifo = requested_allocs is None and equal_order_ids is None and allocation_mode == "fifo"
     if (requested_allocs is not None or equal_order_ids is not None or use_fifo) and txn_type not in {"debit", "settlement"}:
         raise KhataError("Order allocations apply only to Khata payment transactions")
@@ -654,7 +710,7 @@ def record_transaction():
             data["allocation_status"] = "multi_order" if len(sorted_oids) > 1 else "linked"
         elif txn_type in {"debit", "settlement"}:
             data["allocation_status"] = "unlinked"
-        balance = _money_paise(ledger.get("balance", 0), allow_zero=True)
+        balance = _signed_paise(ledger.get("balance", 0))
         pending = 0
         entries = []
         if not is_vendor or active_allocs is not None or use_fifo:
@@ -664,7 +720,7 @@ def record_transaction():
                 raise KhataError("This ledger is not active", 409)
             pending = sum(_money_paise((entry.to_dict() or {}).get("amount")) for entry in entries
                           if (entry.to_dict() or {}).get("status") == "pending")
-            if amount + pending > balance:
+            if not allow_excess and amount + pending > balance:
                 raise KhataError("Payment requests exceed outstanding balance")
         pending_by_order = {}
         for entry in entries:
@@ -698,15 +754,39 @@ def record_transaction():
                 avail_paise = max(rem_paise - (pending_by_order.get(oid, 0) if not is_vendor else 0), 0)
                 if avail_paise > 0 and o_data.get("payment_status") != "paid":
                     fifo_candidates.append((oid, avail_paise))
-            try:
-                active_allocs = allocate_fifo_paise(amount, fifo_candidates)
-            except ValueError as err:
-                raise KhataError(str(err), 409) from err
-            sorted_oids = sorted(active_allocs)
-            data["order_id"] = sorted_oids[0] if len(sorted_oids) == 1 else None
-            data["order_ids"] = sorted_oids
-            data["order_allocations"] = {oid: paise / 100 for oid, paise in sorted(active_allocs.items())}
-            data["allocation_status"] = "multi_order" if len(sorted_oids) > 1 else "linked"
+            if allow_excess:
+                active_allocs, excess_paise = allocate_fifo_with_excess_paise(amount, fifo_candidates)
+                if active_allocs:
+                    sorted_oids = sorted(active_allocs)
+                    data["order_id"] = sorted_oids[0] if len(sorted_oids) == 1 else None
+                    data["order_ids"] = sorted_oids
+                    data["order_allocations"] = {oid: paise / 100 for oid, paise in sorted(active_allocs.items())}
+                    data["allocated_amount"] = sum(active_allocs.values()) / 100
+                    data["excess_amount"] = excess_paise / 100
+                    data["is_advance_credit"] = excess_paise > 0
+                    data["allocation_status"] = (
+                        "allocated_with_advance"
+                        if excess_paise > 0
+                        else ("multi_order" if len(sorted_oids) > 1 else "linked")
+                    )
+                else:
+                    active_allocs = None
+                    data["allocated_amount"] = 0.0
+                    data["excess_amount"] = amount / 100
+                    data["is_advance_credit"] = True
+                    data["allocation_status"] = "advance_credit"
+            else:
+                try:
+                    active_allocs = allocate_fifo_paise(amount, fifo_candidates)
+                except ValueError as err:
+                    raise KhataError(str(err), 409) from err
+                sorted_oids = sorted(active_allocs)
+                data["order_id"] = sorted_oids[0] if len(sorted_oids) == 1 else None
+                data["order_ids"] = sorted_oids
+                data["order_allocations"] = {oid: paise / 100 for oid, paise in sorted(active_allocs.items())}
+                data["allocated_amount"] = amount / 100
+                data["excess_amount"] = 0.0
+                data["allocation_status"] = "multi_order" if len(sorted_oids) > 1 else "linked"
         order_targets = []
         if active_allocs is not None:
             order_refs = []
@@ -731,9 +811,9 @@ def record_transaction():
             if len(order_refs) == 1:
                 data["order_reference"] = order_refs[0]
         updated = balance + amount if txn_type == "credit" else balance - amount
-        if updated < 0:
+        if updated < 0 and not allow_excess:
             raise KhataError("Payment exceeds outstanding balance")
-        if updated > _MAX_PAISE:
+        if updated < -_MAX_PAISE or updated > _MAX_PAISE:
             raise KhataError("Outstanding balance exceeds supported limit")
         if txn_type == "credit" and ledger.get("credit_limit") is not None:
             limit_paise = _money_paise(ledger["credit_limit"], allow_zero=True)
@@ -804,8 +884,9 @@ def _moderate_payment(transaction_id, approve):
         if payment.get("status") != "pending":
             raise KhataError("Payment request has already been reviewed", 409)
         amount = _money_paise(payment.get("amount"))
-        balance = _money_paise(ledger.get("balance", 0), allow_zero=True)
-        if approve and amount > balance:
+        balance = _signed_paise(ledger.get("balance", 0))
+        is_excess = bool(payment.get("is_advance_credit")) or float(payment.get("excess_amount") or 0) > 0
+        if approve and not is_excess and amount > balance:
             raise KhataError("Payment exceeds current outstanding balance", 409)
         order_targets = []
         if approve:
@@ -1059,7 +1140,7 @@ def set_ledger_limit(ledger_id):
         ledger = snap.to_dict() or {}
         if ledger.get("vendor_id") != g.user_id:
             raise KhataError("Only the ledger vendor can configure credit limit", 403)
-        balance = _money_paise(ledger.get("balance", 0), allow_zero=True)
+        balance = _signed_paise(ledger.get("balance", 0))
         if limit_paise is not None and limit_paise < balance:
             raise KhataError("Credit limit cannot be less than current outstanding balance", 409)
         timestamp = now_iso()

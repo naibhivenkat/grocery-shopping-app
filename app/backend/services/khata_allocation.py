@@ -82,6 +82,32 @@ def allocate_fifo_paise(amount_paise: int, order_dues: list[tuple[str, int]]) ->
     return allocations
 
 
+def allocate_fifo_with_excess_paise(
+    amount_paise: int,
+    order_dues: list[tuple[str, int]],
+) -> tuple[dict[str, int], int]:
+    """Distribute [amount_paise] sequentially (FIFO: oldest-first) across [order_dues],
+    returning `(allocations, excess_paise)` when [amount_paise] exceeds total order dues.
+
+    - Never allocates excess to any order or creates negative order due.
+    - Returns `( {}, amount_paise )` if [order_dues] has no positive dues.
+    """
+    if amount_paise <= 0:
+        raise ValueError("Payment amount must be positive")
+    allocations: dict[str, int] = {}
+    remaining = amount_paise
+    for oid, due in order_dues:
+        if remaining <= 0:
+            break
+        if due <= 0:
+            continue
+        take = min(remaining, due)
+        if take > 0:
+            allocations[oid] = take
+            remaining -= take
+    return allocations, remaining
+
+
 def find_unambiguous_reconciliations(
     unpaid_orders: list[tuple[str, int]],
     unlinked_confirmed_txns: list[tuple[str, int]],

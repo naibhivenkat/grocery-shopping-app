@@ -846,3 +846,131 @@ class KhataReconciliationAndNotificationsTest(unittest.TestCase):
         )
         self.assertEqual(rec.status_code, 200)
         self.assertEqual(rec.get_json()["ambiguous_unlinked_transactions"], ["unlinked_949"])
+
+    def test_excess_payment_1300_against_1237_due_and_subsequent_order_application(self):
+        self.store.data[(storage.KHATA_LEDGERS, self.ledger_id)]["balance"] = 1237.0
+        self.store.data[(storage.CUSTOMER_ORDERS, "ord_1000")] = {
+            "vendor_id": "vendor1",
+            "customer_id": "cust1",
+            "khata_ledger_id": self.ledger_id,
+            "order_reference": "ORD-1000",
+            "item_name": "Bulk Staples",
+            "total_price": 1000.0,
+            "partial_amount_paid": 0.0,
+            "due_amount": 1000.0,
+            "payment_method": "khata",
+            "payment_status": "pending",
+            "status": "delivered",
+            "created_at": "2026-12-01T10:00:00Z",
+        }
+        self.store.data[(storage.CUSTOMER_ORDERS, "ord_237")] = {
+            "vendor_id": "vendor1",
+            "customer_id": "cust1",
+            "khata_ledger_id": self.ledger_id,
+            "order_reference": "ORD-237",
+            "item_name": "Spices",
+            "total_price": 237.0,
+            "partial_amount_paid": 0.0,
+            "due_amount": 237.0,
+            "payment_method": "khata",
+            "payment_status": "pending",
+            "status": "delivered",
+            "created_at": "2026-12-02T10:00:00Z",
+        }
+
+        res = self.client.post(
+            "/khata/transactions",
+            json={
+                "ledger_id": self.ledger_id,
+                "type": "debit",
+                "amount": 1300.0,
+                "description": "Excess cash payment",
+                "payment_method": "cash",
+                "allocation_mode": "fifo",
+                "allow_excess": True,
+            },
+            headers={**self._headers("vendor1"), "Idempotency-Key": "excess-1300"},
+        )
+        self.assertEqual(res.status_code, 201)
+        body = res.get_json()
+        self.assertEqual(body["order_allocations"], {"ord_1000": 1000.0, "ord_237": 237.0})
+        self.assertEqual(body["allocated_amount"], 1237.0)
+        self.assertEqual(body["excess_amount"], 63.0)
+        self.assertEqual(body["allocation_status"], "allocated_with_advance")
+        self.assertEqual(self.store.data[(storage.CUSTOMER_ORDERS, "ord_1000")]["due_amount"], 0.0)
+        self.assertEqual(self.store.data[(storage.CUSTOMER_ORDERS, "ord_237")]["due_amount"], 0.0)
+        self.assertEqual(self.store.data[(storage.KHATA_LEDGERS, self.ledger_id)]["balance"], -63.0)
+
+        # Both customer and vendor ledger views agree on reconciliation summary.
+        for actor in ("vendor1", "cust1"):
+            l_res = self.client.get(f"/khata/ledgers/{self.ledger_id}", headers=self._headers(actor))
+            self.assertEqual(l_res.status_code, 200)
+            summary = l_res.get_json()["reconciliation_summary"]
+            self.assertEqual(summary["orders_outstanding_total"], 0.0)
+            self.assertEqual(summary["valid_allocated_payments_total"], 1237.0)
+            self.assertEqual(summary["excess_advance_payments_total"], 63.0)
+            self.assertEqual(summary["advance_credit_total"], 63.0)
+            self.assertEqual(summary["net_payable"], 0.0)
+            self.assertEqual(summary["balance_discrepancy"], 0.0)
+            self.assertFalse(summary["reconciliation_required"])
+
+        # Subsequent ₹100 Khata order automatically consumes the ₹63 advance credit -> ₹37 due.
+        self._seed_khata_order_request(req_id="req_adv_100", order_id="ord_adv_100", amount=100.0)
+        acc = self.client.post(
+            "/vendors/khata/order-requests/req_adv_100/decision",
+            json={"decision": "accepted"},
+            headers=self._headers("vendor1"),
+        )
+        self.assertEqual(acc.status_code, 200)
+        self.assertEqual(self.store.data[(storage.KHATA_LEDGERS, self.ledger_id)]["balance"], 37.0)
+        self.assertEqual(self.store.data[(storage.CUSTOMER_ORDERS, "ord_adv_100")]["partial_amount_paid"], 63.0)
+        self.assertEqual(self.store.data[(storage.CUSTOMER_ORDERS, "ord_adv_100")]["due_amount"], 37.0)
+        self.assertEqual(self.store.data[(storage.CUSTOMER_ORDERS, "ord_adv_100")]["payment_status"], "partially_paid")
+
+    def test_full_settlement_1200_order_clears_due_and_reconciles(self):
+        self.store.data[(storage.KHATA_LEDGERS, self.ledger_id)]["balance"] = 1200.0
+        self.store.data[(storage.CUSTOMER_ORDERS, "ord_1200")] = {
+            "vendor_id": "vendor1",
+            "customer_id": "cust1",
+            "khata_ledger_id": self.ledger_id,
+            "order_reference": "ORD-1200",
+            "item_name": "Monthly Groceries",
+            "total_price": 1200.0,
+            "partial_amount_paid": 0.0,
+            "due_amount": 1200.0,
+            "payment_method": "khata",
+            "payment_status": "pending",
+            "status": "delivered",
+            "created_at": "2026-12-01T10:00:00Z",
+        }
+        r = self.client.post(
+            "/khata/transactions",
+            json={
+                "ledger_id": self.ledger_id,
+                "type": "debit",
+                "amount": 1200.0,
+                "description": "Full payment",
+                "payment_method": "upi",
+                "allocation_mode": "fifo",
+            },
+            headers={**self._headers("vendor1"), "Idempotency-Key": "full-1200"},
+        )
+        self.assertEqual(r.status_code, 201)
+        orders = self.client.get(
+            f"/khata/ledgers/{self.ledger_id}/orders?sort_by=newest",
+            headers=self._headers("cust1"),
+        ).get_json()
+        o = next(item for item in orders if item["order_id"] == "ord_1200")
+        self.assertEqual(o["total_price"], 1200.0)
+        self.assertEqual(o["partial_amount_paid"], 1200.0)
+        self.assertEqual(o["due_amount"], 0.0)
+        self.assertEqual(o["khata_payment_status"], "fully_settled")
+
+        summary = self.client.get(
+            f"/khata/ledgers/{self.ledger_id}",
+            headers=self._headers("cust1"),
+        ).get_json()["reconciliation_summary"]
+        self.assertEqual(summary["orders_outstanding_total"], 0.0)
+        self.assertEqual(summary["unallocated_payments_total"], 0.0)
+        self.assertEqual(summary["ledger_balance"], 0.0)
+        self.assertEqual(summary["balance_discrepancy"], 0.0)
