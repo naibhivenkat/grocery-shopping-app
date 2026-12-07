@@ -66,7 +66,25 @@ def allocate(lines, discount):
     return result
 
 
-def evaluate_promotion(snapshot_id, promotion, vendor_id, lines, now=None):
+def resolve_usage_limits(promotion):
+    """Resolve per-customer and total campaign usage limits with legacy compatibility.
+
+    Legacy documents that only define `usage_limit` (without `per_user_usage_limit`
+    or `total_usage_limit`) treat `usage_limit` as `total_usage_limit`.
+    """
+    per_user = promotion.get('per_user_usage_limit')
+    total = promotion.get('total_usage_limit')
+    legacy_usage = promotion.get('usage_limit')
+    if per_user is None and total is None and legacy_usage is not None:
+        total = legacy_usage
+    raw_used = promotion.get('total_used_count')
+    if raw_used is None:
+        raw_used = promotion.get('used_count')
+    total_used = int(raw_used or 0)
+    return per_user, total, total_used
+
+
+def evaluate_promotion(snapshot_id, promotion, vendor_id, lines, now=None, *, customer_redemptions=0):
     """Evaluate a single promotion against (item_id, gross_paise) lines.
 
     Returns (eligible: bool, discount_paise: int, reason: str | None, normalized: dict | None, eligible_lines: list).
@@ -81,9 +99,11 @@ def evaluate_promotion(snapshot_id, promotion, vendor_id, lines, now=None):
     if (type(promotion.get('revision')) is not int
             or promotion.get('approved_revision') != promotion['revision']):
         return False, 0, 'This offer is pending approval.', None, []
-    usage_limit = promotion.get('usage_limit')
-    used_count = int(promotion.get('used_count') or 0)
-    if isinstance(usage_limit, int) and usage_limit > 0 and used_count >= usage_limit:
+    per_user_limit, total_limit, total_used = resolve_usage_limits(promotion)
+    customer_used = int(customer_redemptions or 0)
+    if isinstance(per_user_limit, int) and per_user_limit > 0 and customer_used >= per_user_limit:
+        return False, 0, 'You have reached your usage limit for this offer.', None, []
+    if isinstance(total_limit, int) and total_limit > 0 and total_used >= total_limit:
         return False, 0, 'This offer has reached its usage limit.', None, []
     try:
         starts = datetime.fromisoformat(str(promotion['starts_at']).replace('Z', '+00:00'))
@@ -120,26 +140,39 @@ def evaluate_promotion(snapshot_id, promotion, vendor_id, lines, now=None):
         shortfall = (min_paise - gross) / 100
         return False, 0, f'Add ₹{shortfall:.2f} more (min order ₹{min_paise / 100:.2f}).', normalized, eligible
     if normalized['discount_type'] == 'fixed':
-        discount = _money_paise(normalized['discount_value'])
+        raw_discount = _money_paise(normalized['discount_value'])
     else:
-        discount = int((Decimal(gross) * Decimal(str(normalized['discount_value'])) / 100).quantize(Decimal('1'), rounding=ROUND_HALF_UP))
-    if normalized['maximum_discount_amount'] is not None:
-        discount = min(discount, _money_paise(normalized['maximum_discount_amount'], allow_zero=True))
+        raw_discount = int((Decimal(gross) * Decimal(str(normalized['discount_value'])) / 100).quantize(Decimal('1'), rounding=ROUND_HALF_UP))
+    cap_paise = _money_paise(normalized['maximum_discount_amount'], allow_zero=True) if normalized['maximum_discount_amount'] is not None else None
+    discount = min(raw_discount, cap_paise) if cap_paise is not None else raw_discount
+    cap_applied = bool(cap_paise is not None and raw_discount > cap_paise)
     discount = min(gross, discount)
+    normalized['eligible_amount'] = gross / 100
+    normalized['calculated_before_cap'] = raw_discount / 100
+    normalized['discount_amount'] = discount / 100
+    normalized['cap_applied'] = cap_applied
     if discount <= 0:
         return False, 0, 'Discount evaluates to ₹0.00.', normalized, eligible
     return True, discount, None, normalized, eligible
 
 
-def best_promotion(snapshots, vendor_id, lines, now=None, *, include_coded=False):
+def best_promotion(snapshots, vendor_id, lines, now=None, *, include_coded=False, customer_redemptions_by_promo=None):
     """Caller reads promotions inside the same stock/order transaction."""
     now = now or datetime.now(timezone.utc)
     choices = []
+    redemptions_map = customer_redemptions_by_promo or {}
     for snapshot in snapshots:
         promotion = snapshot.to_dict() or {}
         if not include_coded and promotion.get('promo_code'):
             continue
-        ok, discount, _, normalized, eligible = evaluate_promotion(snapshot.id, promotion, vendor_id, lines, now=now)
+        ok, discount, _, normalized, eligible = evaluate_promotion(
+            snapshot.id,
+            promotion,
+            vendor_id,
+            lines,
+            now=now,
+            customer_redemptions=redemptions_map.get(snapshot.id, 0),
+        )
         if ok and discount:
             choices.append((discount, snapshot.id, promotion['revision'], normalized, eligible))
     if not choices:

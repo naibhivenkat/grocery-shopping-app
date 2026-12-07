@@ -25,7 +25,7 @@ from db import (
 )
 from notification_delivery import notification_data, deliver_push
 from routes.measurement import metadata, explicit, acknowledge, line_paise, same_base, quantity_label
-from routes.discounts import allocate, best_promotion, evaluate_promotion
+from routes.discounts import allocate, best_promotion, evaluate_promotion, resolve_usage_limits
 from routes.order_amendments import guard_order_mutation
 from razorpay_config import get_razorpay_key_id
 from services.order_lifecycle import legacy_patch, native_lifecycle, normalize_financials, project
@@ -520,6 +520,15 @@ def _create_orders(payload, lines):
                 "created_at": now_iso(), "updated_at": now_iso(),
             }))
         promotion_snapshots = list(tx.get(col("promotions").where(filter=FieldFilter("vendor_id", "==", vendor_id))))
+        customer_redemption_snaps = list(tx.get(col("promotion_redemptions").where(filter=FieldFilter("customer_id", "==", g.user_id))))
+        customer_redemptions_by_promo = {}
+        for r_snap in customer_redemption_snaps:
+            r_data = r_snap.to_dict() or {}
+            if r_data.get("vendor_id") != vendor_id or r_data.get("reversed") is True:
+                continue
+            pid = r_data.get("promotion_id")
+            if pid:
+                customer_redemptions_by_promo[pid] = customer_redemptions_by_promo.get(pid, 0) + 1
         order_lines = [(data["item_id"], data["total_paise"]) for _, _, _, _, data in documents]
         now_utc = datetime.datetime.now(datetime.timezone.utc)
         applied_promo_snap = None
@@ -530,7 +539,12 @@ def _create_orders(payload, lines):
             applied_promo_snap = matched[0]
             promo_dict = applied_promo_snap.to_dict() or {}
             ok, disc_paise, reason, normalized, eligible = evaluate_promotion(
-                applied_promo_snap.id, promo_dict, vendor_id, order_lines, now=now_utc
+                applied_promo_snap.id,
+                promo_dict,
+                vendor_id,
+                order_lines,
+                now=now_utc,
+                customer_redemptions=customer_redemptions_by_promo.get(applied_promo_snap.id, 0),
             )
             if not ok:
                 raise KhataError(reason or f"Promotion code '{requested_code}' cannot be applied", 422)
@@ -548,7 +562,12 @@ def _create_orders(payload, lines):
             applied_promo_snap = matched[0]
             promo_dict = applied_promo_snap.to_dict() or {}
             ok, disc_paise, reason, normalized, eligible = evaluate_promotion(
-                applied_promo_snap.id, promo_dict, vendor_id, order_lines, now=now_utc
+                applied_promo_snap.id,
+                promo_dict,
+                vendor_id,
+                order_lines,
+                now=now_utc,
+                customer_redemptions=customer_redemptions_by_promo.get(applied_promo_snap.id, 0),
             )
             if not ok:
                 raise KhataError(reason or "Selected promotion is not eligible", 422)
@@ -562,7 +581,13 @@ def _create_orders(payload, lines):
         elif skip_auto_promo:
             promotion = {"amount_paise": 0, "shares": {}, "promotion_id": None, "promotion_revision": None, "promotion_rules": None}
         else:
-            promotion = best_promotion(promotion_snapshots, vendor_id, order_lines, now=now_utc)
+            promotion = best_promotion(
+                promotion_snapshots,
+                vendor_id,
+                order_lines,
+                now=now_utc,
+                customer_redemptions_by_promo=customer_redemptions_by_promo,
+            )
             if promotion.get("promotion_id"):
                 applied_promo_snap = next((s for s in promotion_snapshots if s.id == promotion["promotion_id"]), None)
 
@@ -596,13 +621,23 @@ def _create_orders(payload, lines):
                     raise KhataError("Order exceeds available Khata limit; request a limit increase first", 409)
         # All related documents were read before the first transaction write.
         timestamp = now_iso()
+        promo_rules = promotion.get("promotion_rules") or {}
         if applied_promo_snap is not None and promotion.get("promotion_id"):
             p_data = applied_promo_snap.to_dict() or {}
-            u_limit = p_data.get("usage_limit")
-            u_count = int(p_data.get("used_count") or 0)
-            if isinstance(u_limit, int) and u_limit > 0 and u_count >= u_limit:
+            per_user_limit, total_limit, total_used = resolve_usage_limits(p_data)
+            cust_used = customer_redemptions_by_promo.get(applied_promo_snap.id, 0)
+            if isinstance(per_user_limit, int) and per_user_limit > 0 and cust_used >= per_user_limit:
+                raise KhataError("You have reached your usage limit for this offer.", 409)
+            if isinstance(total_limit, int) and total_limit > 0 and total_used >= total_limit:
                 raise KhataError("This offer has reached its usage limit.", 409)
-            tx.update(applied_promo_snap.reference, {"used_count": u_count + 1, "updated_at": timestamp})
+            tx.update(
+                applied_promo_snap.reference,
+                {
+                    "used_count": total_used + 1,
+                    "total_used_count": total_used + 1,
+                    "updated_at": timestamp,
+                },
+            )
             tx.set(doc("promotion_redemptions", f"{batch_ref.id}_{applied_promo_snap.id}"), {
                 "promotion_id": applied_promo_snap.id,
                 "promo_code": promo_code_applied,
@@ -612,6 +647,12 @@ def _create_orders(payload, lines):
                 "batch_id": batch_ref.id,
                 "order_ids": [r.id for r in order_refs],
                 "discount_amount": promotion["amount_paise"] / 100,
+                "eligible_amount": promo_rules.get("eligible_amount"),
+                "calculated_before_cap": promo_rules.get("calculated_before_cap"),
+                "maximum_discount_amount": promo_rules.get("maximum_discount_amount"),
+                "cap_applied": bool(promo_rules.get("cap_applied")),
+                "discount_type": promo_rules.get("discount_type"),
+                "discount_value": promo_rules.get("discount_value"),
                 "created_at": timestamp,
             })
         for ref, item_ref, stock, quantity, data in documents:
@@ -627,6 +668,11 @@ def _create_orders(payload, lines):
                     "subtotal": subtotal / 100, "discount_amount": promotion["amount_paise"] / 100,
                     "promotion_id": promotion["promotion_id"], "promotion_revision": promotion["promotion_revision"],
                     "promo_code": promo_code_applied, "promotion_title": promo_title_applied,
+                    "promotion_rules": promotion.get("promotion_rules"),
+                    "eligible_amount": promo_rules.get("eligible_amount"),
+                    "calculated_before_cap": promo_rules.get("calculated_before_cap"),
+                    "maximum_discount_amount": promo_rules.get("maximum_discount_amount"),
+                    "cap_applied": bool(promo_rules.get("cap_applied")),
                     "payment_exempt": debt == 0}
         if method in {"khata", "credit"}:
             response["khata_approval_status"] = "pending"

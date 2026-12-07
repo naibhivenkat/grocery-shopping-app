@@ -43,6 +43,7 @@ def _discount_breakdown(snapshots):
     manual_type = None
     manual_value = None
     manual_reason = None
+    promo_rules = None
     for entry in snapshots:
         raw_val = entry.to_dict() or {}
         if raw_val.get("status") == "removed":
@@ -63,13 +64,30 @@ def _discount_breakdown(snapshots):
                 manual_reason = str(raw_val.get("manual_discount_reason"))
         else:
             rules = raw_val.get("promotion_rules") if isinstance(raw_val.get("promotion_rules"), dict) else {}
+            if rules and promo_rules is None:
+                promo_rules = rules
             if rules.get("target_type") == "product":
                 product_paise += disc
             else:
                 shop_paise += disc
+    promo_paise = product_paise + shop_paise
+    promo_type = promo_rules.get("discount_type") if promo_rules else None
+    promo_value = promo_rules.get("discount_value") if promo_rules else None
+    eligible_amt = promo_rules.get("eligible_amount") if promo_rules else None
+    before_cap = promo_rules.get("calculated_before_cap") if promo_rules else None
+    max_cap = promo_rules.get("maximum_discount_amount") if promo_rules else None
+    cap_applied = bool(promo_rules.get("cap_applied")) if promo_rules else False
+    if promo_paise > 0 and promo_type == "percentage" and promo_value is not None and not cap_applied and max_cap is not None and before_cap is not None:
+        cap_applied = before_cap > float(max_cap) + 0.005
     return {
         "product_promotion_discount": product_paise / 100,
         "shop_promotion_discount": shop_paise / 100,
+        "promotion_discount_type": promo_type,
+        "promotion_discount_value": promo_value,
+        "eligible_amount": eligible_amt,
+        "calculated_before_cap": before_cap,
+        "maximum_discount_amount": max_cap,
+        "cap_applied": cap_applied,
         "manual_discount": manual_paise / 100,
         "manual_discount_type": manual_type,
         "manual_discount_value": manual_value if manual_value is not None else (manual_paise / 100 if manual_paise > 0 else None),
@@ -228,10 +246,21 @@ def invoice_html(invoice):
                              ('Order date', display_date),
                              ('Payment method', invoice.get('payment_method'))))
     summary_rows = [('Subtotal', invoice['subtotal'], '')]
+    promo_type = invoice.get('promotion_discount_type')
+    promo_val = invoice.get('promotion_discount_value')
+    promo_suffix = ''
+    if promo_type == 'percentage' and promo_val is not None:
+        pct = f"{float(promo_val):g}%"
+        if invoice.get('cap_applied') and invoice.get('maximum_discount_amount') is not None:
+            promo_suffix = f" ({pct}, capped at {money(invoice['maximum_discount_amount'])})"
+        else:
+            promo_suffix = f" ({pct})"
+    elif promo_type == 'fixed':
+        promo_suffix = ' (fixed)'
     if float(invoice.get('product_promotion_discount') or 0) > 0:
-        summary_rows.append(('Product promotion discount', -float(invoice['product_promotion_discount']), ''))
+        summary_rows.append((f'Product promotion discount{promo_suffix}', -float(invoice['product_promotion_discount']), ''))
     if float(invoice.get('shop_promotion_discount') or 0) > 0:
-        summary_rows.append(('Shop promotion discount', -float(invoice['shop_promotion_discount']), ''))
+        summary_rows.append((f'Shop promotion discount{promo_suffix}', -float(invoice['shop_promotion_discount']), ''))
     if float(invoice.get('manual_discount') or 0) > 0:
         manual_label = 'Vendor manual discount'
         if invoice.get('manual_discount_type') == 'percentage' and invoice.get('manual_discount_value') is not None:
@@ -911,6 +940,12 @@ def _create_or_get_order_bill(vendor_id, order_id, notes=""):
         "promotion_id": inv.get("promotion_id"),
         "promo_code": inv.get("promo_code"),
         "promotion_title": inv.get("promotion_title"),
+        "promotion_discount_type": inv.get("promotion_discount_type"),
+        "promotion_discount_value": inv.get("promotion_discount_value"),
+        "eligible_amount": inv.get("eligible_amount"),
+        "calculated_before_cap": inv.get("calculated_before_cap"),
+        "maximum_discount_amount": inv.get("maximum_discount_amount"),
+        "cap_applied": inv.get("cap_applied", False),
         "product_promotion_discount": inv["product_promotion_discount"],
         "shop_promotion_discount": inv["shop_promotion_discount"],
         "manual_discount": inv["manual_discount"],

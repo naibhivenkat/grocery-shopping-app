@@ -530,3 +530,185 @@ class CheckoutPromosBillingAiE2ETests(unittest.TestCase):
             ad_notif = self.store.data.get((storage.NOTIFICATIONS, f"cust_ad_{ad_id}_1_cust-1"))
             self.assertIsNotNone(ad_notif)
             self.assertEqual(ad_notif["type"], "advertisement")
+
+    def test_per_user_usage_limit_allows_multiple_customers_and_blocks_repeat_user(self):
+        now = datetime.now(timezone.utc)
+        for cid in ("cust-2", "cust-3", "cust-4"):
+            self.store.data[(storage.USERS, cid)] = {
+                "email": f"{cid}@example.com",
+                "role": "customer",
+                "full_name": f"Customer {cid}",
+                "is_active": True,
+            }
+        self.store.data[("promotions", "promo-per-user")] = {
+            "vendor_id": "vendor-1",
+            "shop_id": "vendor-1",
+            "target_type": "shop",
+            "target_name": "Fresh Mart",
+            "title": "Welcome ₹50 Off",
+            "body": "Once per customer",
+            "promo_code": "WELCOME50",
+            "per_user_usage_limit": 1,
+            "total_usage_limit": 3,
+            "usage_limit": 3,
+            "used_count": 0,
+            "total_used_count": 0,
+            "discount_type": "fixed",
+            "discount_value": 50,
+            "minimum_order_amount": 100,
+            "maximum_discount_amount": None,
+            "starts_at": (now - timedelta(hours=1)).isoformat(),
+            "ends_at": (now + timedelta(days=5)).isoformat(),
+            "status": "approved",
+            "is_paused": False,
+            "revision": 1,
+            "approved_revision": 1,
+        }
+
+        for idx, cid in enumerate(("cust-1", "cust-2", "cust-3"), start=1):
+            res = self.client.post(
+                "/orders",
+                json={
+                    "item_id": "item-rice",
+                    "quantity": 1,
+                    "payment_method": "cash",
+                    "promo_code": "WELCOME50",
+                    "idempotency_key": f"per-user-{cid}-1",
+                },
+                headers={"Authorization": f"Bearer {cid}"},
+            )
+            self.assertEqual(res.status_code, 201, res.get_json())
+            self.assertEqual(res.json["discount_amount"], 50.0)
+            self.assertEqual(self.store.data[("promotions", "promo-per-user")]["total_used_count"], idx)
+
+        # Idempotent retry for cust-1 does not double count
+        retry = self.client.post(
+            "/orders",
+            json={
+                "item_id": "item-rice",
+                "quantity": 1,
+                "payment_method": "cash",
+                "promo_code": "WELCOME50",
+                "idempotency_key": "per-user-cust-1-1",
+            },
+            headers={"Authorization": "Bearer cust-1"},
+        )
+        self.assertEqual(retry.status_code, 201)
+        self.assertEqual(self.store.data[("promotions", "promo-per-user")]["total_used_count"], 3)
+
+        # cust-1 cannot reuse per_user_usage_limit=1
+        ev_repeat = self.client.post(
+            "/promotions/evaluate",
+            json={"items": [{"item_id": "item-rice", "quantity": 1}], "promo_code": "WELCOME50"},
+            headers={"Authorization": "Bearer cust-1"},
+        )
+        self.assertEqual(ev_repeat.status_code, 200)
+        self.assertIsNotNone(ev_repeat.json["code_error"])
+        self.assertIn("usage limit", ev_repeat.json["code_error"].lower())
+
+        # cust-4 blocked by total_usage_limit=3
+        res_4 = self.client.post(
+            "/orders",
+            json={
+                "item_id": "item-rice",
+                "quantity": 1,
+                "payment_method": "cash",
+                "promo_code": "WELCOME50",
+                "idempotency_key": "per-user-cust-4-1",
+            },
+            headers={"Authorization": "Bearer cust-4"},
+        )
+        self.assertEqual(res_4.status_code, 422)
+
+    def test_percentage_cap_and_fixed_discount_breakdown_across_evaluate_order_bill_invoice(self):
+        now = datetime.now(timezone.utc)
+        self.store.data[(storage.SHOP_ITEMS, "item-bulk")] = {
+            "vendor_id": "vendor-1",
+            "name": "Bulk Grain",
+            "price": 1100.0,
+            "stock_quantity": 20,
+            "is_available": True,
+        }
+        self.store.data[("promotions", "promo-pct-cap")] = {
+            "vendor_id": "vendor-1",
+            "shop_id": "vendor-1",
+            "target_type": "shop",
+            "target_name": "Fresh Mart",
+            "title": "10% Mega Sale",
+            "body": "10% off up to Rs 200",
+            "promo_code": "MEGA10",
+            "per_user_usage_limit": 5,
+            "total_usage_limit": None,
+            "usage_limit": None,
+            "used_count": 0,
+            "total_used_count": 0,
+            "discount_type": "percentage",
+            "discount_value": 10,
+            "minimum_order_amount": 500,
+            "maximum_discount_amount": 200,
+            "starts_at": (now - timedelta(hours=1)).isoformat(),
+            "ends_at": (now + timedelta(days=5)).isoformat(),
+            "status": "approved",
+            "is_paused": False,
+            "revision": 1,
+            "approved_revision": 1,
+        }
+
+        # Case A: 10% of 1100 = 110 (cap not reached)
+        ev_uncapped = self.client.post(
+            "/promotions/evaluate",
+            json={"items": [{"item_id": "item-bulk", "quantity": 1}], "promo_code": "MEGA10"},
+            headers={"Authorization": "Bearer cust-1"},
+        )
+        self.assertEqual(ev_uncapped.status_code, 200)
+        self.assertEqual(ev_uncapped.json["eligible_amount"], 1100.0)
+        self.assertEqual(ev_uncapped.json["calculated_before_cap"], 110.0)
+        self.assertFalse(ev_uncapped.json["cap_applied"])
+        self.assertEqual(ev_uncapped.json["discount_amount"], 110.0)
+
+        # Case B: 10% of 3300 = 330 -> capped at 200
+        ev_capped = self.client.post(
+            "/promotions/evaluate",
+            json={"items": [{"item_id": "item-bulk", "quantity": 3}], "promo_code": "MEGA10"},
+            headers={"Authorization": "Bearer cust-1"},
+        )
+        self.assertEqual(ev_capped.status_code, 200)
+        self.assertEqual(ev_capped.json["eligible_amount"], 3300.0)
+        self.assertEqual(ev_capped.json["calculated_before_cap"], 330.0)
+        self.assertEqual(ev_capped.json["maximum_discount_amount"], 200.0)
+        self.assertTrue(ev_capped.json["cap_applied"])
+        self.assertEqual(ev_capped.json["discount_amount"], 200.0)
+
+        order_res = self.client.post(
+            "/orders",
+            json={
+                "item_id": "item-bulk",
+                "quantity": 3,
+                "payment_method": "cash",
+                "promo_code": "MEGA10",
+                "idempotency_key": "pct-cap-order-1",
+            },
+            headers={"Authorization": "Bearer cust-1"},
+        )
+        self.assertEqual(order_res.status_code, 201)
+        self.assertTrue(order_res.json["cap_applied"])
+        self.assertEqual(order_res.json["calculated_before_cap"], 330.0)
+        self.assertEqual(order_res.json["discount_amount"], 200.0)
+        oid = order_res.json["order_id"]
+
+        inv = self.client.get(f"/orders/{oid}/invoice", headers={"Authorization": "Bearer cust-1"})
+        self.assertEqual(inv.status_code, 200)
+        self.assertTrue(inv.json["cap_applied"])
+        self.assertEqual(inv.json["promotion_discount_type"], "percentage")
+        self.assertEqual(inv.json["promotion_discount_value"], 10)
+        self.assertEqual(inv.json["maximum_discount_amount"], 200)
+
+        bill = self.client.post(
+            "/vendors/bills/from-order",
+            json={"order_id": oid},
+            headers={"Authorization": "Bearer vendor-1"},
+        )
+        self.assertEqual(bill.status_code, 201)
+        self.assertTrue(bill.json["cap_applied"])
+        self.assertEqual(bill.json["calculated_before_cap"], 330.0)
+        self.assertEqual(bill.json["maximum_discount_amount"], 200)

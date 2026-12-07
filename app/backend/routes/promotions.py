@@ -15,10 +15,11 @@ from firebase_admin import firestore
 from flask import Blueprint, g, jsonify, request
 from google.cloud.firestore_v1.base_query import FieldFilter
 
-from auth_utils import require_role
+from auth_utils import _extract_token, decode_token, require_role
+from firebase_admin import auth as firebase_auth
 from db import CUSTOMER_ORDERS, KHATA_LEDGERS, NOTIFICATIONS, SHOP_ITEMS, USER_FAVORITES, USERS, col, db, doc, now_iso, to_dict
 from notification_delivery import notification_data, deliver_push
-from routes.discounts import RULE_FIELDS, evaluate_promotion, rules
+from routes.discounts import RULE_FIELDS, evaluate_promotion, resolve_usage_limits, rules
 from routes.khata import KhataError, _money_paise
 from routes.measurement import line_paise
 import subscription_service as subscriptions
@@ -28,14 +29,17 @@ from routes.subscriptions import subscription_error
 promotions_bp = Blueprint("promotions", __name__)
 promotions_bp.register_error_handler(subscriptions.SubscriptionError, subscription_error)
 PROMOTIONS = "promotions"
+PROMOTION_REDEMPTIONS = "promotion_redemptions"
 CONTENT_FIELDS = {
     "target_type", "shop_id", "product_id", "title", "body", "image_url",
     "starts_at", "ends_at", "promo_code", "usage_limit",
+    "per_user_usage_limit", "total_usage_limit",
 } | RULE_FIELDS
 PUBLIC_FIELDS = {
     "uid", "target_type", "shop_id", "product_id", "city_id", "title", "body",
     "image_url", "starts_at", "ends_at", "target_name",
     "promo_code", "usage_limit", "used_count",
+    "per_user_usage_limit", "total_usage_limit", "total_used_count",
 } | RULE_FIELDS
 
 
@@ -177,14 +181,14 @@ def _promo_code(value):
     return code
 
 
-def _usage_limit(value):
+def _usage_limit(value, field="usage_limit"):
     if value in (None, ""):
         return None
     if isinstance(value, bool) or not isinstance(value, (int, str)) or not str(value).strip().isdigit():
-        raise PromotionError("usage_limit must be a positive whole number")
+        raise PromotionError(f"{field} must be a positive whole number")
     limit = int(str(value).strip())
     if limit < 1 or limit > 1_000_000:
-        raise PromotionError("usage_limit must be between 1 and 1,000,000")
+        raise PromotionError(f"{field} must be between 1 and 1,000,000")
     return limit
 
 
@@ -215,7 +219,11 @@ def _content(content, vendor_id, vendor):
     except KhataError as error:
         raise PromotionError(error.detail) from None
     promo_code = _promo_code(content.get("promo_code"))
-    usage_limit = _usage_limit(content.get("usage_limit"))
+    per_user_limit = _usage_limit(content.get("per_user_usage_limit"), "per_user_usage_limit")
+    total_limit = _usage_limit(content.get("total_usage_limit"), "total_usage_limit")
+    legacy_limit = _usage_limit(content.get("usage_limit"), "usage_limit")
+    if total_limit is None and per_user_limit is None and legacy_limit is not None:
+        total_limit = legacy_limit
     if promo_code and discount_rules["discount_type"] == "none":
         raise PromotionError("Promo codes require a fixed or percentage discount")
     return {
@@ -224,7 +232,9 @@ def _content(content, vendor_id, vendor):
         "body": _text(content.get("body"), "body", 1000),
         "image_url": _image(content.get("image_url")),
         "promo_code": promo_code,
-        "usage_limit": usage_limit,
+        "per_user_usage_limit": per_user_limit,
+        "total_usage_limit": total_limit,
+        "usage_limit": total_limit,
         "starts_at": starts.isoformat(), "ends_at": ends.isoformat(),
     }
 
@@ -356,6 +366,73 @@ def list_available_promotions():
     return jsonify(items)
 
 
+def _optional_authenticated_customer_id():
+    token = _extract_token()
+    if not token:
+        return None
+    try:
+        payload = decode_token(token)
+        sub = payload.get("sub")
+        return sub if isinstance(sub, str) and sub and "/" not in sub else None
+    except Exception:
+        try:
+            payload = firebase_auth.verify_id_token(token, check_revoked=False)
+            uid = payload.get("uid")
+            if not isinstance(uid, str) or not uid:
+                return None
+            snap = next(
+                iter(col(USERS).where(filter=FieldFilter("firebase_id", "==", uid)).limit(1).stream()),
+                None,
+            )
+            return snap.id if snap is not None else None
+        except Exception:
+            return None
+
+
+def _customer_redemptions_for_vendor(customer_id, vendor_id):
+    if not customer_id:
+        return {}
+    counts = {}
+    for snap in col(PROMOTION_REDEMPTIONS).where(filter=FieldFilter("customer_id", "==", customer_id)).stream():
+        data = snap.to_dict() or {}
+        if data.get("vendor_id") != vendor_id or data.get("reversed") is True:
+            continue
+        pid = data.get("promotion_id")
+        if pid:
+            counts[pid] = counts.get(pid, 0) + 1
+    return counts
+
+
+def _offer_breakdown(promo, normalized, disc_paise, ok):
+    norm = normalized or {}
+    eligible_amt = norm.get("eligible_amount") if ok else None
+    before_cap = norm.get("calculated_before_cap") if ok else None
+    cap_applied = bool(norm.get("cap_applied")) if ok else False
+    return {
+        "eligible_amount": eligible_amt,
+        "calculated_before_cap": before_cap,
+        "maximum_discount_amount": promo.get("maximum_discount_amount"),
+        "cap_applied": cap_applied,
+        "discount_amount": disc_paise / 100 if ok else 0.0,
+    }
+
+
+def _applied_payload(uid, promo, normalized, disc_paise, selection_mode):
+    return {
+        "uid": uid,
+        "title": promo.get("title") or "Shop Offer",
+        "promo_code": promo.get("promo_code"),
+        "target_type": promo.get("target_type") or "shop",
+        "discount_type": promo.get("discount_type"),
+        "discount_value": promo.get("discount_value", 0),
+        "minimum_order_amount": promo.get("minimum_order_amount", 0),
+        "per_user_usage_limit": promo.get("per_user_usage_limit"),
+        "total_usage_limit": promo.get("total_usage_limit"),
+        "selection_mode": selection_mode,
+        **_offer_breakdown(promo, normalized, disc_paise, True),
+    }
+
+
 @promotions_bp.post("/promotions/evaluate")
 def evaluate_cart_promotions():
     """Authoritative server-side cart promotion & promo-code evaluation (read-only)."""
@@ -401,6 +478,8 @@ def evaluate_cart_promotions():
     vendor_id = next(iter(vendor_ids))
 
     now = datetime.now(timezone.utc)
+    customer_id = _optional_authenticated_customer_id()
+    redemptions_map = _customer_redemptions_for_vendor(customer_id, vendor_id)
     snaps = list(col(PROMOTIONS).where(filter=FieldFilter("vendor_id", "==", vendor_id)).stream())
 
     available_offers = []
@@ -408,14 +487,18 @@ def evaluate_cart_promotions():
     code_error = None
     matched_code_snap = None
     matched_id_snap = None
+    offer_by_uid = {}
 
     for snap in snaps:
         promo = snap.to_dict() or {}
-        ok, disc_paise, reason, normalized, _ = evaluate_promotion(snap.id, promo, vendor_id, lines, now=now)
+        customer_used = redemptions_map.get(snap.id, 0)
+        ok, disc_paise, reason, normalized, _ = evaluate_promotion(
+            snap.id, promo, vendor_id, lines, now=now, customer_redemptions=customer_used
+        )
         if requested_code and (promo.get("promo_code") or "").upper() == requested_code:
-            matched_code_snap = (snap, promo, ok, disc_paise, reason)
+            matched_code_snap = (snap, promo, ok, disc_paise, reason, normalized)
         if requested_promo_id and snap.id == requested_promo_id:
-            matched_id_snap = (snap, promo, ok, disc_paise, reason)
+            matched_id_snap = (snap, promo, ok, disc_paise, reason, normalized)
 
         # Show approved, non-paused, non-expired offers (and skip advertising-only)
         if promo.get("status") != "approved" or promo.get("is_paused"):
@@ -424,7 +507,9 @@ def evaluate_cart_promotions():
             continue
         if reason in {"This offer has expired.", "This offer has not started yet."}:
             continue
-        available_offers.append({
+        per_user_limit, total_limit, total_used = resolve_usage_limits(promo)
+        breakdown = _offer_breakdown(promo, normalized, disc_paise, ok)
+        offer_entry = {
             "uid": snap.id,
             "title": promo.get("title") or "Shop Offer",
             "body": promo.get("body") or "",
@@ -437,63 +522,44 @@ def evaluate_cart_promotions():
             "minimum_order_amount": promo.get("minimum_order_amount", 0),
             "maximum_discount_amount": promo.get("maximum_discount_amount"),
             "usage_limit": promo.get("usage_limit"),
-            "used_count": int(promo.get("used_count") or 0),
+            "per_user_usage_limit": per_user_limit,
+            "total_usage_limit": total_limit,
+            "used_count": total_used,
+            "total_used_count": total_used,
+            "customer_used_count": customer_used,
             "eligible": ok,
             "reason": reason,
             "estimated_discount": disc_paise / 100 if ok else 0.0,
-        })
+            **breakdown,
+        }
+        available_offers.append(offer_entry)
+        offer_by_uid[snap.id] = (promo, normalized, disc_paise)
 
     if requested_code:
         if matched_code_snap is None:
             code_error = f"Promotion code '{requested_code}' is not valid for this shop."
         else:
-            snap, promo, ok, disc_paise, reason = matched_code_snap
+            snap, promo, ok, disc_paise, reason, normalized = matched_code_snap
             if not ok:
                 code_error = reason or f"Promotion code '{requested_code}' cannot be applied."
             else:
-                applied_offer = {
-                    "uid": snap.id,
-                    "title": promo.get("title") or "Shop Offer",
-                    "promo_code": promo.get("promo_code"),
-                    "target_type": promo.get("target_type") or "shop",
-                    "discount_type": promo.get("discount_type"),
-                    "discount_value": promo.get("discount_value", 0),
-                    "discount_amount": disc_paise / 100,
-                    "selection_mode": "code",
-                }
+                applied_offer = _applied_payload(snap.id, promo, normalized, disc_paise, "code")
     elif requested_promo_id:
         if matched_id_snap is None:
             code_error = "Selected promotion was not found."
         else:
-            snap, promo, ok, disc_paise, reason = matched_id_snap
+            snap, promo, ok, disc_paise, reason, normalized = matched_id_snap
             if not ok:
                 code_error = reason or "Selected promotion is not eligible for this cart."
             else:
-                applied_offer = {
-                    "uid": snap.id,
-                    "title": promo.get("title") or "Shop Offer",
-                    "promo_code": promo.get("promo_code"),
-                    "target_type": promo.get("target_type") or "shop",
-                    "discount_type": promo.get("discount_type"),
-                    "discount_value": promo.get("discount_value", 0),
-                    "discount_amount": disc_paise / 100,
-                    "selection_mode": "manual",
-                }
+                applied_offer = _applied_payload(snap.id, promo, normalized, disc_paise, "manual")
     elif payload.get("auto_apply", True):
         auto_eligible = [o for o in available_offers if o["eligible"] and not o.get("promo_code")]
         if auto_eligible:
             auto_eligible.sort(key=lambda o: (-o["estimated_discount"], o["uid"]))
             best = auto_eligible[0]
-            applied_offer = {
-                "uid": best["uid"],
-                "title": best["title"],
-                "promo_code": None,
-                "target_type": best["target_type"],
-                "discount_type": best["discount_type"],
-                "discount_value": best["discount_value"],
-                "discount_amount": best["estimated_discount"],
-                "selection_mode": "auto",
-            }
+            promo, normalized, disc_paise = offer_by_uid[best["uid"]]
+            applied_offer = _applied_payload(best["uid"], promo, normalized, disc_paise, "auto")
 
     disc_val = applied_offer["discount_amount"] if applied_offer else 0.0
     disc_paise = _money_paise(disc_val, allow_zero=True)
@@ -502,6 +568,10 @@ def evaluate_cart_promotions():
         "vendor_id": vendor_id,
         "subtotal": subtotal_paise / 100,
         "discount_amount": disc_paise / 100,
+        "eligible_amount": applied_offer.get("eligible_amount") if applied_offer else None,
+        "calculated_before_cap": applied_offer.get("calculated_before_cap") if applied_offer else None,
+        "maximum_discount_amount": applied_offer.get("maximum_discount_amount") if applied_offer else None,
+        "cap_applied": bool(applied_offer.get("cap_applied")) if applied_offer else False,
         "final_total": final_paise / 100,
         "applied_promotion": applied_offer,
         "code_error": code_error,
@@ -522,7 +592,7 @@ def create_promotion():
         apply_capability = subscriptions.catalog_change_plan(transaction, g.user_id, capability="promotions", lookup=doc)
         transaction.set(ref, {
         **content, "vendor_id": g.user_id, "status": "pending", "is_paused": False,
-        "revision": 1, "price_paise": 0, "used_count": 0, "moderation_reason": None,
+        "revision": 1, "price_paise": 0, "used_count": 0, "total_used_count": 0, "moderation_reason": None,
         "moderated_at": None, "moderated_by": None, "approved_revision": None,
         "created_at": timestamp, "updated_at": timestamp,
         })
