@@ -1,4 +1,5 @@
-"""Party-scoped order bills and vendor discounts on uncollected cash orders."""
+"""Party-scoped order bills and vendor discounts on uncollected orders."""
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from io import BytesIO
 from routes.measurement import metadata, quantity_label
 from routes.discounts import allocate
@@ -11,7 +12,7 @@ from flask import Blueprint, g, jsonify, request, send_file, Response
 from google.cloud.firestore_v1.base_query import FieldFilter
 
 from auth_utils import require_auth, require_role
-from db import CUSTOMER_ORDERS, col, db, doc, now_iso
+from db import CUSTOMER_ORDERS, KHATA_LEDGERS, USERS, col, db, doc, now_iso, to_dict
 from routes.khata import KhataError, _khata_error, _identifier, _money_paise, _payload
 
 billing_bp = Blueprint("billing", __name__)
@@ -35,6 +36,47 @@ def _format_order_date(dt_val):
         return str(dt_val)
 
 
+def _discount_breakdown(snapshots):
+    product_paise = 0
+    shop_paise = 0
+    manual_paise = 0
+    manual_type = None
+    manual_value = None
+    manual_reason = None
+    for entry in snapshots:
+        raw_val = entry.to_dict() or {}
+        if raw_val.get("status") == "removed":
+            continue
+        disc = _money_paise(raw_val.get("discount_amount", 0), allow_zero=True)
+        if disc <= 0:
+            continue
+        is_manual = (
+            raw_val.get("discount_source") == "manual"
+            or _money_paise(raw_val.get("manual_discount_paise", 0), allow_zero=True) > 0
+        )
+        if is_manual:
+            manual_paise += disc
+            manual_type = raw_val.get("manual_discount_type") or manual_type or "fixed"
+            if raw_val.get("manual_discount_value") is not None:
+                manual_value = float(raw_val.get("manual_discount_value"))
+            if raw_val.get("manual_discount_reason"):
+                manual_reason = str(raw_val.get("manual_discount_reason"))
+        else:
+            rules = raw_val.get("promotion_rules") if isinstance(raw_val.get("promotion_rules"), dict) else {}
+            if rules.get("target_type") == "product":
+                product_paise += disc
+            else:
+                shop_paise += disc
+    return {
+        "product_promotion_discount": product_paise / 100,
+        "shop_promotion_discount": shop_paise / 100,
+        "manual_discount": manual_paise / 100,
+        "manual_discount_type": manual_type,
+        "manual_discount_value": manual_value if manual_value is not None else (manual_paise / 100 if manual_paise > 0 else None),
+        "manual_discount_reason": manual_reason,
+    }
+
+
 def invoice_data(order_id, selected_ids=None):
     snap = doc(CUSTOMER_ORDERS, _identifier(order_id, "order_id")).get()
     if not snap.exists:
@@ -54,6 +96,7 @@ def invoice_data(order_id, selected_ids=None):
         if not selected_ids.issubset(available):
             raise KhataError("Selected items do not belong to this current bill", 422)
     lines = []
+    selected_snapshots = []
     for entry in snapshots:
         raw_val = entry.to_dict() or {}
         if raw_val.get("status") == "removed":
@@ -62,6 +105,7 @@ def invoice_data(order_id, selected_ids=None):
             raise KhataError("Bill contains inconsistent parties", 409)
         if selected_ids is not None and entry.id not in selected_ids:
             continue
+        selected_snapshots.append(entry)
         value = normalize_financials(raw_val)
         total = _money_paise(value.get("total_price", 0), allow_zero=True)
         discount = _money_paise(value.get("discount_amount", 0), allow_zero=True)
@@ -96,14 +140,23 @@ def invoice_data(order_id, selected_ids=None):
 
     available_snapshots = {entry.id for entry in snapshots if (entry.to_dict() or {}).get("status") != "removed"}
     is_partial_selection = bool(selected_ids is not None and len(selected_ids) < len(available_snapshots))
+    breakdown = _discount_breakdown(selected_snapshots)
+    canonical_order_id = lines[0]["order_id"] if lines else order_id
 
-    return {"invoice_number": inv_number, "created_at": order.get("created_at"),
-            "customer_name": order.get("customer_name") or "Customer", "shop_name": order.get("vendor_name") or "Shop",
+    return {"invoice_number": inv_number, "order_id": canonical_order_id, "batch_id": batch_id,
+            "created_at": order.get("created_at"),
+            "customer_id": order.get("customer_id"),
+            "customer_name": order.get("customer_name") or "Customer",
+            "customer_phone": order.get("customer_phone") or "",
+            "shop_name": order.get("vendor_name") or "Shop",
+            "shop_phone": order.get("vendor_phone") or "",
+            "shop_address": order.get("vendor_shop_description") or "",
             "payment_method": order.get("payment_method"), "lines": lines,
             "amendment_pending": any((entry.to_dict() or {}).get("amendment_pending") for entry in snapshots),
             "selection": is_partial_selection,
             "subtotal": sum(round(line["subtotal"] * 100) for line in lines) / 100,
             "discount": sum(round(line["discount"] * 100) for line in lines) / 100,
+            **breakdown,
             "total": total_val,
             "due": due_val,
             "paid_amount": paid_val,
@@ -169,9 +222,23 @@ def invoice_html(invoice):
                              ('Invoice number', invoice.get('invoice_number')),
                              ('Order date', display_date),
                              ('Payment method', invoice.get('payment_method'))))
-    totals = ''.join(f'<tr class="{style}"><th scope="row">{caption}</th><td class="numeric">{money(invoice[field])}</td></tr>'
-        for caption, field, style in (('Subtotal', 'subtotal', ''), ('Discount', 'discount', ''),
-                                     ('Total payable', 'total', 'grand-total'), ('Amount due', 'due', 'amount-due')))
+    summary_rows = [('Subtotal', invoice['subtotal'], '')]
+    if float(invoice.get('product_promotion_discount') or 0) > 0:
+        summary_rows.append(('Product promotion discount', -float(invoice['product_promotion_discount']), ''))
+    if float(invoice.get('shop_promotion_discount') or 0) > 0:
+        summary_rows.append(('Shop promotion discount', -float(invoice['shop_promotion_discount']), ''))
+    if float(invoice.get('manual_discount') or 0) > 0:
+        manual_label = 'Vendor manual discount'
+        if invoice.get('manual_discount_type') == 'percentage' and invoice.get('manual_discount_value') is not None:
+            manual_label = f"Vendor manual discount ({float(invoice['manual_discount_value']):g}%)"
+        summary_rows.append((manual_label, -float(invoice['manual_discount']), ''))
+    summary_rows.extend([
+        ('Total discount', invoice['discount'], ''),
+        ('Total payable', invoice['total'], 'grand-total'),
+        ('Amount due', invoice['due'], 'amount-due'),
+    ])
+    totals = ''.join(f'<tr class="{style}"><th scope="row">{caption}</th><td class="numeric">{money(val)}</td></tr>'
+        for caption, val, style in summary_rows)
     selection = 'Selected items only' if invoice.get('selection') else 'Shop order items'
     amendment_note = '<p class="notice">An order change is awaiting confirmation. This invoice shows the current order amounts.</p>' if invoice.get('amendment_pending') else ''
     # loadHtmlString does not retain HTTP response headers. Keep an equivalent
@@ -332,7 +399,33 @@ def get_invoice_pdf(order_id):
 @require_role("vendor")
 def discount_order(order_id):
     payload = _payload()
-    amount = _money_paise(payload.get("amount"), allow_zero=True)
+    discount_type = payload.get("discount_type")
+    if discount_type is None:
+        discount_type = "fixed"
+    if not isinstance(discount_type, str) or discount_type not in {"fixed", "percentage"}:
+        raise KhataError("discount_type must be 'fixed' or 'percentage'", 422)
+
+    raw_value = payload.get("discount_value")
+    if raw_value is None and "amount" in payload:
+        raw_value = payload.get("amount")
+
+    reason = str(payload.get("reason") or "").strip()[:200]
+    pct_decimal = None
+    fixed_paise = None
+    if discount_type == "percentage":
+        if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float, str, Decimal)):
+            raise KhataError("Percentage discount must be a number between 0 and 100", 422)
+        try:
+            pct_decimal = Decimal(str(raw_value))
+            if not pct_decimal.is_finite() or pct_decimal < 0 or pct_decimal > 100:
+                raise ValueError()
+        except (InvalidOperation, ValueError):
+            raise KhataError("Percentage discount must be between 0 and 100", 422) from None
+        discount_value_num = float(pct_decimal)
+    else:
+        fixed_paise = _money_paise(raw_value, allow_zero=True)
+        discount_value_num = fixed_paise / 100
+
     ref = doc(CUSTOMER_ORDERS, _identifier(order_id, "order_id"))
     audit_ref = col("order_discount_changes").document()
 
@@ -353,47 +446,160 @@ def discount_order(order_id):
         batch_snap = batch_ref.get(transaction=tx) if batch_ref else None
         if batch_id:
             snapshots = list(tx.get(col(CUSTOMER_ORDERS).where(filter=FieldFilter("batch_id", "==", batch_id))))
+
+        # Read any linked Khata ledger, Khata order request, and vendor_bills BEFORE writes
+        ledger_ids = {
+            (m.to_dict() or {}).get("khata_ledger_id")
+            for m in snapshots
+            if (m.to_dict() or {}).get("khata_ledger_id")
+        }
+        ledger_snaps = {}
+        for lid in ledger_ids:
+            l_ref = doc(KHATA_LEDGERS, lid)
+            ledger_snaps[lid] = l_ref.get(transaction=tx)
+        req_ref = doc("khata_order_requests", batch_id) if batch_id else None
+        req_snap = req_ref.get(transaction=tx) if req_ref else None
+        existing_bills = list(
+            tx.get(col("vendor_bills").where(filter=FieldFilter("vendor_id", "==", g.user_id)))
+        )
+
         lines = []
+        old_total_paise = 0
         for member in snapshots:
             value = member.to_dict() or {}
+            if value.get("status") == "removed":
+                continue
             if (value.get("vendor_id"), value.get("customer_id")) != (g.user_id, order.get("customer_id")):
                 raise KhataError("Order contains inconsistent parties", 409)
+            method = str(value.get("payment_method") or "cash").lower()
             exempt = value.get("payment_exempt") is True and _money_paise(value.get("total_price"), allow_zero=True) == 0
             collected = _money_paise(value.get("partial_amount_paid", 0), allow_zero=True)
-            if (value.get("payment_method") != "cash" or value.get("status") not in {"pending", "confirmed", "packed"}
+            paid_amt = _money_paise(value.get("paid_amount", 0), allow_zero=True)
+            if (method != "cash"
+                    or value.get("status") not in {"pending", "confirmed", "packed"}
                     or value.get("payment_status") not in ({"pending", "paid"} if exempt else {"pending"})
-                    or collected > 0 or value.get("payment_intent_id") or value.get("refund_status")
+                    or collected > 0 or paid_amt > 0
+                    or value.get("payment_intent_id") or value.get("refund_status")
                     or value.get("payment_id") or value.get("razorpay_payment_id") or value.get("paid_at")):
                 raise KhataError("Discounts can be changed only on uncollected cash orders", 409)
             total = _money_paise(value.get("total_price"), allow_zero=True)
             previous = _money_paise(value.get("discount_amount", 0), allow_zero=True)
             gross = _money_paise(value.get("subtotal", (total + previous) / 100), allow_zero=True)
+            old_total_paise += total
             lines.append((member, value, gross))
-        shares = allocate([(member.id, gross) for member, _, gross in lines], amount)
+
         subtotal = sum(gross for _, _, gross in lines)
+        if discount_type == "percentage":
+            amount = int((Decimal(subtotal) * pct_decimal / Decimal(100)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+        else:
+            amount = fixed_paise
+        if amount > subtotal:
+            raise KhataError("Discount cannot exceed the order subtotal", 422)
+
+        shares = allocate([(member.id, gross) for member, _, gross in lines], amount)
+        new_total_paise = subtotal - amount
+        delta_paise = new_total_paise - old_total_paise
         timestamp = now_iso()
+
         for member, value, gross in lines:
             discount = shares[member.id]
             total = gross - discount
-            tx.update(member.reference, legacy_patch(value, {"subtotal": gross / 100, "discount_amount": discount / 100,
-                "total_price": total / 100, "total_paise": total, "due_amount": total / 100,
-                "payment_exempt": total == 0, "payment_status": "paid" if subtotal == amount else "pending",
-                "partial_amount_paid": 0, "promotion_id": None, "promotion_revision": None, "promotion_rules": None,
-                "discount_source": "manual", "discount_updated_by": g.user_id, "updated_at": timestamp}))
-        tx.set(audit_ref, {"vendor_id": g.user_id, "customer_id": order.get("customer_id"),
-                           "batch_id": batch_id, "order_id": order_id, "amount_paise": amount,
-                           "previous": [{"order_id": member.id, "discount_amount": value.get("discount_amount", 0),
-                                         "promotion_id": value.get("promotion_id"), "promotion_revision": value.get("promotion_revision"),
-                                         "promotion_rules": value.get("promotion_rules")} for member, value, _ in lines],
-                           "created_at": timestamp})
+            patch = {
+                "subtotal": gross / 100,
+                "discount_amount": discount / 100,
+                "total_price": total / 100,
+                "total_paise": total,
+                "due_amount": total / 100,
+                "payment_exempt": total == 0,
+                "payment_status": "paid" if subtotal == amount else "pending",
+                "partial_amount_paid": 0,
+                "promotion_id": None,
+                "promotion_revision": None,
+                "promotion_rules": None,
+                "discount_source": "manual" if amount > 0 else None,
+                "manual_discount_paise": discount,
+                "manual_discount_type": discount_type if amount > 0 else None,
+                "manual_discount_value": discount_value_num if amount > 0 else 0.0,
+                "manual_discount_reason": reason if (amount > 0 and reason) else None,
+                "discount_updated_by": g.user_id,
+                "updated_at": timestamp,
+            }
+            tx.update(member.reference, legacy_patch(value, patch))
+
+        for lid, l_snap in ledger_snaps.items():
+            if l_snap.exists and delta_paise != 0:
+                l_data = l_snap.to_dict() or {}
+                cur_bal = _money_paise(l_data.get("balance", 0), allow_zero=True)
+                updated_bal = max(0, cur_bal + delta_paise)
+                tx.update(l_snap.reference, {"balance": updated_bal / 100, "updated_at": timestamp})
+
+        if req_snap is not None and req_snap.exists:
+            tx.update(req_snap.reference, {"amount": new_total_paise / 100, "updated_at": timestamp})
+
+        tx.set(audit_ref, {
+            "vendor_id": g.user_id,
+            "customer_id": order.get("customer_id"),
+            "batch_id": batch_id,
+            "order_id": order_id,
+            "discount_type": discount_type,
+            "discount_value": discount_value_num,
+            "amount_paise": amount,
+            "reason": reason,
+            "previous": [
+                {
+                    "order_id": member.id,
+                    "discount_amount": value.get("discount_amount", 0),
+                    "promotion_id": value.get("promotion_id"),
+                    "promotion_revision": value.get("promotion_revision"),
+                    "promotion_rules": value.get("promotion_rules"),
+                }
+                for member, value, _ in lines
+            ],
+            "created_at": timestamp,
+        })
         if batch_snap is not None and batch_snap.exists:
             batch = batch_snap.to_dict() or {}
-            response = {**batch.get("response", {}), "subtotal": subtotal / 100, "discount_amount": amount / 100,
-                        "total_price": (subtotal - amount) / 100, "payment_exempt": amount == subtotal,
-                        "promotion_id": None, "promotion_revision": None}
-            tx.set(batch_ref, {"response": response, "promotion_rules": None, "discount_updated_by": g.user_id,
-                               "discount_source": "manual", "manual_discount_paise": amount,
-                               "updated_at": timestamp}, merge=True)
+            response = {
+                **batch.get("response", {}),
+                "subtotal": subtotal / 100,
+                "discount_amount": amount / 100,
+                "total_price": new_total_paise / 100,
+                "payment_exempt": amount == subtotal,
+                "promotion_id": None,
+                "promotion_revision": None,
+            }
+            tx.set(batch_ref, {
+                "response": response,
+                "promotion_rules": None,
+                "discount_updated_by": g.user_id,
+                "discount_source": "manual" if amount > 0 else None,
+                "manual_discount_paise": amount,
+                "manual_discount_type": discount_type if amount > 0 else None,
+                "manual_discount_value": discount_value_num if amount > 0 else 0.0,
+                "manual_discount_reason": reason if (amount > 0 and reason) else None,
+                "updated_at": timestamp,
+            }, merge=True)
+
+        member_ids = {m.id for m, _, _ in lines}
+        for b_snap in existing_bills:
+            b_data = b_snap.to_dict() or {}
+            if b_data.get("status") == "Cancelled":
+                continue
+            if (batch_id and b_data.get("batch_id") == batch_id) or b_data.get("order_id") in member_ids:
+                tx.update(b_snap.reference, {
+                    "subtotal": subtotal / 100,
+                    "product_promotion_discount": 0.0,
+                    "shop_promotion_discount": 0.0,
+                    "manual_discount": amount / 100,
+                    "manual_discount_type": discount_type if amount > 0 else None,
+                    "manual_discount_value": discount_value_num if amount > 0 else 0.0,
+                    "manual_discount_reason": reason if (amount > 0 and reason) else None,
+                    "discount": amount / 100,
+                    "grand_total": new_total_paise / 100,
+                    "due_amount": new_total_paise / 100,
+                    "updated_at": timestamp,
+                })
+
     update(db().transaction())
     return jsonify(invoice_data(order_id))
 
@@ -407,8 +613,330 @@ def _bill_shape(snap):
     d.setdefault("tax", 0.0)
     d.setdefault("delivery_charge", 0.0)
     d.setdefault("discount", 0.0)
+    d.setdefault("product_promotion_discount", 0.0)
+    d.setdefault("shop_promotion_discount", 0.0)
+    d.setdefault("manual_discount", 0.0)
     d.setdefault("grand_total", 0.0)
     return d
+
+
+def _vendor_customer_records(vendor_id):
+    customers = {}
+
+    def ensure(cid):
+        if cid not in customers:
+            customers[cid] = {
+                "customer_id": cid,
+                "customer_name": "",
+                "customer_phone": "",
+                "customer_email": "",
+                "customer_address": "",
+                "order_count": 0,
+                "khata_balance": 0.0,
+                "last_order_at": "",
+            }
+        return customers[cid]
+
+    seen_batches = set()
+    for snap in col(CUSTOMER_ORDERS).where(filter=FieldFilter("vendor_id", "==", vendor_id)).stream():
+        val = snap.to_dict() or {}
+        cid = val.get("customer_id")
+        if not cid:
+            continue
+        rec = ensure(cid)
+        if not rec["customer_name"] and val.get("customer_name"):
+            rec["customer_name"] = str(val["customer_name"]).strip()
+        if not rec["customer_phone"] and val.get("customer_phone"):
+            rec["customer_phone"] = str(val["customer_phone"]).strip()
+        if not rec["customer_address"] and (val.get("delivery_address") or val.get("customer_address")):
+            rec["customer_address"] = str(val.get("delivery_address") or val.get("customer_address")).strip()
+        batch_key = val.get("batch_id") or snap.id
+        if batch_key not in seen_batches and val.get("status") not in {"cancelled", "rejected", "voided", "removed"}:
+            seen_batches.add(batch_key)
+            rec["order_count"] += 1
+        created = str(val.get("created_at") or "")
+        if created > rec["last_order_at"]:
+            rec["last_order_at"] = created
+
+    for snap in col(KHATA_LEDGERS).where(filter=FieldFilter("vendor_id", "==", vendor_id)).stream():
+        val = snap.to_dict() or {}
+        cid = val.get("customer_id")
+        if not cid:
+            continue
+        rec = ensure(cid)
+        if not rec["customer_name"] and val.get("customer_name"):
+            rec["customer_name"] = str(val["customer_name"]).strip()
+        if not rec["customer_phone"] and val.get("customer_phone"):
+            rec["customer_phone"] = str(val["customer_phone"]).strip()
+        rec["khata_balance"] = round(float(val.get("balance") or 0.0), 2)
+
+    for cid, rec in customers.items():
+        u_snap = doc(USERS, cid).get()
+        if u_snap.exists:
+            u = u_snap.to_dict() or {}
+            if not rec["customer_name"]:
+                rec["customer_name"] = str(u.get("full_name") or u.get("name") or "Customer").strip()
+            if not rec["customer_phone"]:
+                rec["customer_phone"] = str(u.get("phone") or u.get("mobile") or "").strip()
+            if not rec["customer_email"]:
+                rec["customer_email"] = str(u.get("email") or "").strip()
+            if not rec["customer_address"]:
+                addrs = u.get("addresses")
+                if isinstance(addrs, list) and addrs:
+                    first_addr = addrs[0]
+                    if isinstance(first_addr, dict):
+                        rec["customer_address"] = str(first_addr.get("address") or first_addr.get("formatted_address") or "").strip()
+                    elif isinstance(first_addr, str):
+                        rec["customer_address"] = first_addr.strip()
+        if not rec["customer_name"]:
+            rec["customer_name"] = "Customer"
+        parts = [rec["customer_name"]]
+        if rec["customer_phone"]:
+            parts.append(rec["customer_phone"])
+        parts.append(f"ID: {cid[:8]}")
+        rec["display_label"] = " · ".join(parts)
+
+    return list(customers.values())
+
+
+@billing_bp.get("/vendors/customers/search")
+@billing_bp.get("/bills/customers/search")
+@require_role("vendor", "admin")
+def search_vendor_customers():
+    q = (request.args.get("q") or "").strip().lower()
+    records = _vendor_customer_records(g.user_id)
+    if q:
+        filtered = [
+            r for r in records
+            if q in (r.get("customer_name") or "").lower()
+            or q in (r.get("customer_phone") or "").lower()
+            or q in (r.get("customer_id") or "").lower()
+            or q in (r.get("customer_email") or "").lower()
+        ]
+    else:
+        filtered = records
+    filtered.sort(key=lambda r: (r.get("last_order_at") or "", r.get("customer_name") or ""), reverse=True)
+    return jsonify(filtered[:30])
+
+
+@billing_bp.get("/vendors/customers/<customer_id>/orders")
+@billing_bp.get("/bills/customers/<customer_id>/orders")
+@require_role("vendor", "admin")
+def list_vendor_customer_orders(customer_id):
+    cid = _identifier(customer_id, "customer_id")
+    existing_bills = {}
+    for b_snap in col("vendor_bills").where(filter=FieldFilter("vendor_id", "==", g.user_id)).stream():
+        b_data = b_snap.to_dict() or {}
+        if b_data.get("status") == "Cancelled":
+            continue
+        if b_data.get("batch_id"):
+            existing_bills[f"batch:{b_data['batch_id']}"] = b_snap.id
+        if b_data.get("order_id"):
+            existing_bills[f"order:{b_data['order_id']}"] = b_snap.id
+
+    grouped = {}
+    for snap in col(CUSTOMER_ORDERS).where(filter=FieldFilter("vendor_id", "==", g.user_id)).stream():
+        val = snap.to_dict() or {}
+        if val.get("customer_id") != cid:
+            continue
+        status = str(val.get("status") or "pending").lower()
+        if status in {"cancelled", "rejected", "voided", "removed"} or val.get("khata_approval_status") == "rejected":
+            continue
+        key = val.get("batch_id") or snap.id
+        grouped.setdefault(key, []).append(snap)
+
+    results = []
+    for key, snaps in grouped.items():
+        snaps.sort(key=lambda s: s.id)
+        first = snaps[0].to_dict() or {}
+        batch_id = first.get("batch_id")
+        subtotal_paise = 0
+        discount_paise = 0
+        total_paise = 0
+        due_paise = 0
+        paid_paise = 0
+        items = []
+        for s in snaps:
+            v = normalize_financials(s.to_dict() or {})
+            tot = _money_paise(v.get("total_price", 0), allow_zero=True)
+            disc = _money_paise(v.get("discount_amount", 0), allow_zero=True)
+            sub = _money_paise(v.get("subtotal", (tot + disc) / 100), allow_zero=True)
+            due = _money_paise(v.get("due_amount", 0), allow_zero=True)
+            paid = _money_paise(v.get("partial_amount_paid", 0), allow_zero=True)
+            subtotal_paise += sub
+            discount_paise += disc
+            total_paise += tot
+            due_paise += due
+            paid_paise += paid
+            items.append({
+                "order_id": s.id,
+                "name": v.get("item_name") or "Product",
+                "quantity": v.get("quantity", 1),
+                "quantity_label": quantity_label(v.get("quantity", 1), v),
+                "rate": float(v.get("item_selling_price", v.get("item_unit_price", 0)) or 0),
+                "subtotal": sub / 100,
+                "discount": disc / 100,
+                "total": tot / 100,
+            })
+        breakdown = _discount_breakdown(snaps)
+        ref_code = first.get("order_reference") or key[:8].upper()
+        if not ref_code.startswith("LS-"):
+            ref_code = f"LS-{ref_code}"
+        bill_id = (
+            existing_bills.get(f"batch:{batch_id}") if batch_id else None
+        ) or existing_bills.get(f"order:{snaps[0].id}")
+        results.append({
+            "order_id": snaps[0].id,
+            "batch_id": batch_id,
+            "order_reference": ref_code,
+            "status": first.get("status") or "pending",
+            "payment_method": first.get("payment_method") or "cash",
+            "payment_status": "paid" if due_paise <= 0 else ("partially_paid" if paid_paise > 0 else "pending"),
+            "created_at": first.get("created_at") or "",
+            "subtotal": subtotal_paise / 100,
+            "discount": discount_paise / 100,
+            **breakdown,
+            "grand_total": total_paise / 100,
+            "paid_amount": paid_paise / 100,
+            "due_amount": due_paise / 100,
+            "items": items,
+            "existing_bill_id": bill_id,
+        })
+    results.sort(key=lambda r: r.get("created_at") or "", reverse=True)
+    return jsonify(results)
+
+
+def _find_existing_bill_for_order(vendor_id, order_id, batch_id):
+    for snap in col("vendor_bills").where(filter=FieldFilter("vendor_id", "==", vendor_id)).stream():
+        data = snap.to_dict() or {}
+        if data.get("status") == "Cancelled":
+            continue
+        if batch_id and data.get("batch_id") == batch_id:
+            return snap
+        if data.get("order_id") == order_id:
+            return snap
+    return None
+
+
+def _create_or_get_order_bill(vendor_id, order_id, notes=""):
+    snap = doc(CUSTOMER_ORDERS, _identifier(order_id, "order_id")).get()
+    if not snap.exists:
+        raise KhataError("Order not found", 404)
+    order = snap.to_dict() or {}
+    if order.get("vendor_id") != vendor_id:
+        raise KhataError("Not your order", 403)
+    snapshots = [snap]
+    batch_id = order.get("batch_id")
+    if batch_id:
+        snapshots = list(col(CUSTOMER_ORDERS).where(filter=FieldFilter("batch_id", "==", batch_id)).stream())
+    active_snaps = [s for s in snapshots if (s.to_dict() or {}).get("status") != "removed"]
+    if not active_snaps:
+        raise KhataError("Order has no active items", 409)
+    for s in active_snaps:
+        st = str((s.to_dict() or {}).get("status") or "").lower()
+        if st in {"cancelled", "rejected", "voided"} or (s.to_dict() or {}).get("khata_approval_status") == "rejected":
+            raise KhataError("Cannot generate a bill for a cancelled or rejected order", 409)
+
+    existing = _find_existing_bill_for_order(vendor_id, active_snaps[0].id, batch_id)
+    if existing is not None:
+        shaped = _bill_shape(existing)
+        shaped["already_exists"] = True
+        return shaped, 200
+
+    inv = invoice_data(active_snaps[0].id)
+    customer_id = inv.get("customer_id")
+    customer_phone = inv.get("customer_phone") or ""
+    customer_address = str(order.get("delivery_address") or order.get("customer_address") or "").strip()
+    if customer_id and (not customer_phone or not customer_address):
+        c_snap = doc(USERS, customer_id).get()
+        if c_snap.exists:
+            c_data = c_snap.to_dict() or {}
+            if not customer_phone:
+                customer_phone = str(c_data.get("phone") or c_data.get("mobile") or "").strip()
+            if not customer_address and isinstance(c_data.get("addresses"), list) and c_data["addresses"]:
+                first_addr = c_data["addresses"][0]
+                if isinstance(first_addr, dict):
+                    customer_address = str(first_addr.get("address") or first_addr.get("formatted_address") or "").strip()
+                elif isinstance(first_addr, str):
+                    customer_address = first_addr.strip()
+
+    vendor_snap = doc(USERS, vendor_id).get()
+    vendor_data = vendor_snap.to_dict() or {} if vendor_snap.exists else {}
+    shop_name = inv.get("shop_name") or vendor_data.get("shop_name") or vendor_data.get("full_name") or "Local Shop"
+    shop_phone = inv.get("shop_phone") or str(vendor_data.get("phone") or "").strip()
+    shop_address = inv.get("shop_address") or str(vendor_data.get("shop_address") or vendor_data.get("address") or "").strip()
+
+    bill_items = [
+        {
+            "order_id": line["order_id"],
+            "name": line["name"],
+            "quantity": line["quantity"],
+            "quantity_label": line["quantity_label"],
+            "rate": line["item_selling_price"],
+            "subtotal": line["subtotal"],
+            "discount": line["discount"],
+            "total": line["total"],
+        }
+        for line in inv["lines"]
+    ]
+    bill_status = "Paid" if inv["payment_status"] == "paid" else "Issued"
+    bill_ref = col("vendor_bills").document()
+    timestamp = now_iso()
+    bill_number = inv["invoice_number"]
+    bill_data = {
+        "bill_number": bill_number,
+        "invoice_number": inv["invoice_number"],
+        "vendor_id": vendor_id,
+        "vendor_name": shop_name,
+        "shop_phone": shop_phone,
+        "shop_address": shop_address,
+        "customer_id": customer_id,
+        "customer_name": inv["customer_name"],
+        "customer_phone": customer_phone,
+        "customer_address": customer_address,
+        "order_id": inv["order_id"],
+        "batch_id": batch_id,
+        "order_reference": inv["invoice_number"],
+        "payment_method": inv["payment_method"],
+        "payment_status": inv["payment_status"],
+        "items": bill_items,
+        "subtotal": inv["subtotal"],
+        "tax": 0.0,
+        "delivery_charge": 0.0,
+        "product_promotion_discount": inv["product_promotion_discount"],
+        "shop_promotion_discount": inv["shop_promotion_discount"],
+        "manual_discount": inv["manual_discount"],
+        "manual_discount_type": inv["manual_discount_type"],
+        "manual_discount_value": inv["manual_discount_value"],
+        "manual_discount_reason": inv["manual_discount_reason"],
+        "discount": inv["discount"],
+        "grand_total": inv["total"],
+        "paid_amount": inv["paid_amount"],
+        "due_amount": inv["due"],
+        "status": bill_status,
+        "notes": notes.strip(),
+        "created_at": timestamp,
+        "updated_at": timestamp,
+    }
+    @firestore.transactional
+    def write_bill(tx):
+        tx.set(bill_ref, bill_data)
+
+    write_bill(db().transaction())
+    bill_data["id"] = bill_ref.id
+    bill_data["already_exists"] = False
+    return bill_data, 201
+
+
+@billing_bp.post("/vendors/bills/from-order")
+@require_role("vendor")
+def create_bill_from_order():
+    payload = _payload()
+    order_id = payload.get("order_id")
+    if not order_id:
+        raise KhataError("order_id is required", 422)
+    bill_data, status_code = _create_or_get_order_bill(g.user_id, order_id, notes=str(payload.get("notes") or ""))
+    return jsonify(bill_data), status_code
 
 
 @billing_bp.post("/bills")
@@ -416,9 +944,12 @@ def _bill_shape(snap):
 @require_role("vendor")
 def create_bill():
     payload = _payload()
+    order_id = payload.get("order_id")
+    if order_id:
+        bill_data, status_code = _create_or_get_order_bill(g.user_id, order_id, notes=str(payload.get("notes") or ""))
+        return jsonify(bill_data), status_code
     customer_name = (payload.get("customer_name") or "Walk-in Customer").strip()
     customer_phone = (payload.get("customer_phone") or "").strip()
-    order_id = payload.get("order_id")
     raw_items = payload.get("items") or []
     if not isinstance(raw_items, list) or not raw_items:
         raise KhataError("At least one bill item is required", 422)
@@ -477,7 +1008,11 @@ def create_bill():
         "created_at": timestamp,
         "updated_at": timestamp,
     }
-    bill_ref.set(bill_data)
+    @firestore.transactional
+    def write_bill(tx):
+        tx.set(bill_ref, bill_data)
+
+    write_bill(db().transaction())
     bill_data["id"] = bill_ref.id
     return jsonify(bill_data), 201
 

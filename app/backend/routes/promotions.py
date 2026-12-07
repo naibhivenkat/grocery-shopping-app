@@ -137,6 +137,8 @@ def _target(content, vendor_id, vendor):
     target_name = vendor.get("shop_name") or vendor.get("full_name") or "Shop"
     product_id = content.get("product_id")
     if target_type == "product":
+        if product_id in (None, ""):
+            raise PromotionError("Select a product for this product promotion")
         _id(product_id, "product_id")
         snapshot = doc(SHOP_ITEMS, product_id).get()
         if not snapshot.exists:
@@ -152,6 +154,9 @@ def _target(content, vendor_id, vendor):
         raise PromotionError("product_id is only valid for product promotions")
     else:
         product_id = None
+    if city_id in (None, ""):
+        raw_city = str(vendor.get("city") or "default").strip().lower()
+        city_id = re.sub(r"[^a-z0-9_.-]+", "-", raw_city).strip(".-") or "default"
     _id(city_id, "Shop or product city_id")
     return {
         "target_type": target_type, "shop_id": shop_id, "product_id": product_id,

@@ -31,7 +31,12 @@ def rules(content):
             raise KhataError('Percentage must be from 0.01 to 100 with at most two decimal places') from None
         value = float(percentage)
     elif kind == 'fixed':
-        value = _rule_paise(value) / 100
+        if value in (None, ''):
+            raise KhataError('Fixed discount amount in rupees must be greater than 0')
+        try:
+            value = _rule_paise(value) / 100
+        except KhataError:
+            raise KhataError('Fixed discount amount in rupees must be greater than 0 with at most two decimal places') from None
     else:
         if value is not None and _rule_paise(value, allow_zero=True) != 0:
             raise KhataError('Advertising-only promotions cannot specify a discount value')
