@@ -143,6 +143,8 @@ def invoice_data(order_id, selected_ids=None):
     breakdown = _discount_breakdown(selected_snapshots)
     canonical_order_id = lines[0]["order_id"] if lines else order_id
 
+    if snap.exists:
+        snap_data = snap.to_dict() or {}
     return {"invoice_number": inv_number, "order_id": canonical_order_id, "batch_id": batch_id,
             "created_at": order.get("created_at"),
             "customer_id": order.get("customer_id"),
@@ -152,6 +154,9 @@ def invoice_data(order_id, selected_ids=None):
             "shop_phone": order.get("vendor_phone") or "",
             "shop_address": order.get("vendor_shop_description") or "",
             "payment_method": order.get("payment_method"), "lines": lines,
+            "promotion_id": order.get("promotion_id"),
+            "promo_code": order.get("promo_code"),
+            "promotion_title": order.get("promotion_title"),
             "amendment_pending": any((entry.to_dict() or {}).get("amendment_pending") for entry in snapshots),
             "selection": is_partial_selection,
             "subtotal": sum(round(line["subtotal"] * 100) for line in lines) / 100,
@@ -903,6 +908,9 @@ def _create_or_get_order_bill(vendor_id, order_id, notes=""):
         "subtotal": inv["subtotal"],
         "tax": 0.0,
         "delivery_charge": 0.0,
+        "promotion_id": inv.get("promotion_id"),
+        "promo_code": inv.get("promo_code"),
+        "promotion_title": inv.get("promotion_title"),
         "product_promotion_discount": inv["product_promotion_discount"],
         "shop_promotion_discount": inv["shop_promotion_discount"],
         "manual_discount": inv["manual_discount"],
@@ -1059,3 +1067,104 @@ def update_bill(bill_id):
     snap.reference.update(updates)
     updated_snap = snap.reference.get()
     return jsonify(_bill_shape(updated_snap))
+
+
+@billing_bp.put("/bills/<bill_id>/discount")
+@billing_bp.put("/vendors/bills/<bill_id>/discount")
+@require_role("vendor")
+def discount_bill(bill_id):
+    """Apply or update a fixed/percentage manual discount on an eligible pending bill."""
+    payload = _payload()
+    discount_type = payload.get("discount_type") or "fixed"
+    if not isinstance(discount_type, str) or discount_type not in {"fixed", "percentage"}:
+        raise KhataError("discount_type must be 'fixed' or 'percentage'", 422)
+    raw_value = payload.get("discount_value")
+    if raw_value is None and "amount" in payload:
+        raw_value = payload.get("amount")
+    reason = str(payload.get("reason") or "").strip()[:200]
+
+    pct_decimal = None
+    fixed_paise = None
+    if discount_type == "percentage":
+        if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float, str, Decimal)):
+            raise KhataError("Percentage discount must be a number between 0 and 100", 422)
+        try:
+            pct_decimal = Decimal(str(raw_value))
+            if not pct_decimal.is_finite() or pct_decimal < 0 or pct_decimal > 100:
+                raise ValueError()
+        except (InvalidOperation, ValueError):
+            raise KhataError("Percentage discount must be between 0 and 100", 422) from None
+        discount_value_num = float(pct_decimal)
+    else:
+        fixed_paise = _money_paise(raw_value, allow_zero=True)
+        discount_value_num = fixed_paise / 100
+
+    bill_ref = doc("vendor_bills", _identifier(bill_id, "bill_id"))
+    bill_snap = bill_ref.get()
+    if not bill_snap.exists:
+        raise KhataError("Bill not found", 404)
+    bill_data = bill_snap.to_dict() or {}
+    if bill_data.get("vendor_id") != g.user_id:
+        raise KhataError("Not your bill", 403)
+    bill_status = str(bill_data.get("status") or "Issued")
+    paid_amt = _money_paise(bill_data.get("paid_amount", 0), allow_zero=True)
+    if bill_status in {"Paid", "Cancelled"} or bill_data.get("payment_status") in {"paid", "partially_paid"} or paid_amt > 0:
+        raise KhataError("Manual discounts can only be applied to eligible unpaid pending bills", 409)
+
+    linked_order_id = bill_data.get("order_id")
+    if linked_order_id:
+        # Delegate to order discount transaction which atomically syncs orders, batch, audit, and vendor_bills.
+        discount_order(linked_order_id)
+        updated_snap = bill_ref.get()
+        return jsonify(_bill_shape(updated_snap))
+
+    # Standalone bill without order_id: apply atomic transaction on vendor_bills + audit
+    audit_ref = col("bill_discount_changes").document()
+
+    @firestore.transactional
+    def apply_standalone(tx):
+        snap = bill_ref.get(transaction=tx)
+        if not snap.exists:
+            raise KhataError("Bill not found", 404)
+        cur = snap.to_dict() or {}
+        if cur.get("vendor_id") != g.user_id:
+            raise KhataError("Not your bill", 403)
+        if str(cur.get("status") or "Issued") in {"Paid", "Cancelled"} or _money_paise(cur.get("paid_amount", 0), allow_zero=True) > 0:
+            raise KhataError("Manual discounts can only be applied to eligible unpaid pending bills", 409)
+        subtotal_paise = _money_paise(cur.get("subtotal", 0), allow_zero=True)
+        tax_paise = _money_paise(cur.get("tax", 0), allow_zero=True)
+        del_paise = _money_paise(cur.get("delivery_charge", 0), allow_zero=True)
+        eligible_paise = subtotal_paise + tax_paise + del_paise
+        if discount_type == "percentage":
+            disc_paise = int((Decimal(subtotal_paise) * pct_decimal / Decimal(100)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+        else:
+            disc_paise = fixed_paise
+        if disc_paise > eligible_paise:
+            raise KhataError("Discount cannot exceed bill total", 422)
+        new_grand_paise = max(0, eligible_paise - disc_paise)
+        ts = now_iso()
+        tx.update(bill_ref, {
+            "manual_discount": disc_paise / 100,
+            "manual_discount_type": discount_type if disc_paise > 0 else None,
+            "manual_discount_value": discount_value_num if disc_paise > 0 else 0.0,
+            "manual_discount_reason": reason if (disc_paise > 0 and reason) else None,
+            "discount": disc_paise / 100,
+            "grand_total": new_grand_paise / 100,
+            "due_amount": new_grand_paise / 100,
+            "discount_updated_by": g.user_id,
+            "updated_at": ts,
+        })
+        tx.set(audit_ref, {
+            "bill_id": bill_id,
+            "vendor_id": g.user_id,
+            "discount_type": discount_type,
+            "discount_value": discount_value_num,
+            "amount_paise": disc_paise,
+            "reason": reason,
+            "previous_discount": cur.get("discount", 0),
+            "previous_grand_total": cur.get("grand_total", 0),
+            "created_at": ts,
+        })
+
+    apply_standalone(db().transaction())
+    return jsonify(_bill_shape(bill_ref.get()))

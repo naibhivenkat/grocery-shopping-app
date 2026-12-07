@@ -25,8 +25,9 @@ from db import (
 )
 from notification_delivery import notification_data, deliver_push
 from routes.measurement import metadata, explicit, acknowledge, line_paise, same_base, quantity_label
-from routes.discounts import best_promotion
+from routes.discounts import allocate, best_promotion, evaluate_promotion
 from routes.order_amendments import guard_order_mutation
+from razorpay_config import get_razorpay_key_id
 from services.order_lifecycle import legacy_patch, native_lifecycle, normalize_financials, project
 
 
@@ -301,6 +302,59 @@ def get_shop(shop_id):
     return jsonify(_with_vendor_profile(item))
 
 
+@shops_bp.get("/shops/<vendor_id>/payment-options")
+@require_auth
+def shop_payment_options(vendor_id):
+    from routes.khata import _ledger_id
+    vendor_snap = doc(USERS, vendor_id).get()
+    if not vendor_snap.exists:
+        return jsonify({"detail": "Shop not found"}), 404
+    vendor_data = vendor_snap.to_dict() or {}
+    if vendor_data.get("role") != "vendor" or vendor_data.get("is_suspended"):
+        return jsonify({"detail": "Shop is unavailable"}), 404
+
+    accepts_cash = vendor_data.get("accepts_cash") is not False
+    accepts_online = vendor_data.get("accepts_online") is not False
+    accepts_khata = vendor_data.get("accepts_khata") is not False
+    try:
+        razorpay_ready = bool(get_razorpay_key_id())
+    except Exception:
+        razorpay_ready = False
+
+    ledger_snap = doc("khata_ledgers", _ledger_id(vendor_id, g.user_id)).get()
+    ledger = ledger_snap.to_dict() or {} if ledger_snap.exists else {}
+    khata_status = ledger.get("status")
+    khata_eligible = accepts_khata and ledger_snap.exists and khata_status == "active"
+
+    return jsonify({
+        "vendor_id": vendor_id,
+        "cash": {
+            "available": accepts_cash,
+            "reason": None if accepts_cash else "Cash payment is disabled by this shop.",
+        },
+        "razorpay": {
+            "available": accepts_online and razorpay_ready,
+            "configured": razorpay_ready,
+            "reason": None if (accepts_online and razorpay_ready) else (
+                "Online payment is disabled by this shop."
+                if not accepts_online
+                else "Online payment is not configured on the server."
+            ),
+        },
+        "khata": {
+            "available": khata_eligible,
+            "status": khata_status,
+            "credit_limit": ledger.get("credit_limit"),
+            "balance": ledger.get("balance", 0),
+            "reason": None if khata_eligible else (
+                "Khata credit is disabled by this shop."
+                if not accepts_khata
+                else "Ask the shop owner to approve a Khata ledger first."
+            ),
+        },
+    })
+
+
 # ── Customer orders ────────────────────────────────────────────────────────
 
 def _paise(value):
@@ -338,6 +392,11 @@ def _create_orders(payload, lines):
     key = request.headers.get("Idempotency-Key") or payload.get("idempotency_key")
     if key is not None and (not isinstance(key, str) or not 8 <= len(key) <= 128):
         return {"detail": "idempotency_key must contain 8 to 128 characters"}, 422
+    requested_code = payload.get("promo_code")
+    requested_code = str(requested_code).strip().upper() if requested_code not in (None, "") else None
+    requested_promo_id = payload.get("promotion_id")
+    requested_promo_id = str(requested_promo_id).strip() if requested_promo_id not in (None, "") else None
+    skip_auto_promo = bool(payload.get("skip_auto_promotion"))
     prepared = []
     seen = set()
     try:
@@ -360,7 +419,10 @@ def _create_orders(payload, lines):
         hashlib.sha256(f"{g.user_id}:{key}".encode()).hexdigest() if key else None)
     order_refs = [col(CUSTOMER_ORDERS).document() for _ in prepared]
     fingerprint_lines = [(i, q, line["quantity_unit"]) if "quantity_unit" in line else (i, q) for i, q, line in prepared]
-    fingerprint = hashlib.sha256(repr((method, fingerprint_lines)).encode()).hexdigest()
+    fp_tuple = (method, fingerprint_lines)
+    if requested_code or requested_promo_id or skip_auto_promo:
+        fp_tuple = (method, fingerprint_lines, requested_code, requested_promo_id, skip_auto_promo)
+    fingerprint = hashlib.sha256(repr(fp_tuple).encode()).hexdigest()
     customer_name = _customer_name(g.user_id)
 
     @firestore.transactional
@@ -382,6 +444,12 @@ def _create_orders(payload, lines):
         if not vendor.exists or (vendor.to_dict() or {}).get("role") != "vendor" or (vendor.to_dict() or {}).get("is_suspended"):
             raise ValueError("Shop is unavailable")
         vendor_data = vendor.to_dict() or {}
+        if method == "cash" and vendor_data.get("accepts_cash") is False:
+            raise KhataError("This shop does not accept Cash orders", 409)
+        if method == "razorpay" and vendor_data.get("accepts_online") is False:
+            raise KhataError("This shop does not accept online payments", 409)
+        if method in {"khata", "credit"} and vendor_data.get("accepts_khata") is False:
+            raise KhataError("This shop does not accept Khata orders", 409)
         shop_title = vendor_data.get("shop_name") or vendor_data.get("full_name") or "SHOP"
         shop_code = re.sub(r'[^A-Z0-9]', '', shop_title.upper())[:4] or "SHOP"
         date_str = datetime.datetime.now(datetime.timezone.utc).strftime("%y%m%d")
@@ -452,8 +520,55 @@ def _create_orders(payload, lines):
                 "created_at": now_iso(), "updated_at": now_iso(),
             }))
         promotion_snapshots = list(tx.get(col("promotions").where(filter=FieldFilter("vendor_id", "==", vendor_id))))
-        promotion = best_promotion(promotion_snapshots, vendor_id,
-                                   [(data["item_id"], data["total_paise"]) for _, _, _, _, data in documents])
+        order_lines = [(data["item_id"], data["total_paise"]) for _, _, _, _, data in documents]
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        applied_promo_snap = None
+        if requested_code:
+            matched = [s for s in promotion_snapshots if ((s.to_dict() or {}).get("promo_code") or "").upper() == requested_code]
+            if not matched:
+                raise KhataError(f"Promotion code '{requested_code}' is not valid for this shop", 422)
+            applied_promo_snap = matched[0]
+            promo_dict = applied_promo_snap.to_dict() or {}
+            ok, disc_paise, reason, normalized, eligible = evaluate_promotion(
+                applied_promo_snap.id, promo_dict, vendor_id, order_lines, now=now_utc
+            )
+            if not ok:
+                raise KhataError(reason or f"Promotion code '{requested_code}' cannot be applied", 422)
+            promotion = {
+                "amount_paise": disc_paise,
+                "shares": allocate(eligible, disc_paise),
+                "promotion_id": applied_promo_snap.id,
+                "promotion_revision": promo_dict.get("revision"),
+                "promotion_rules": normalized,
+            }
+        elif requested_promo_id:
+            matched = [s for s in promotion_snapshots if s.id == requested_promo_id]
+            if not matched:
+                raise KhataError("Selected promotion was not found", 422)
+            applied_promo_snap = matched[0]
+            promo_dict = applied_promo_snap.to_dict() or {}
+            ok, disc_paise, reason, normalized, eligible = evaluate_promotion(
+                applied_promo_snap.id, promo_dict, vendor_id, order_lines, now=now_utc
+            )
+            if not ok:
+                raise KhataError(reason or "Selected promotion is not eligible", 422)
+            promotion = {
+                "amount_paise": disc_paise,
+                "shares": allocate(eligible, disc_paise),
+                "promotion_id": applied_promo_snap.id,
+                "promotion_revision": promo_dict.get("revision"),
+                "promotion_rules": normalized,
+            }
+        elif skip_auto_promo:
+            promotion = {"amount_paise": 0, "shares": {}, "promotion_id": None, "promotion_revision": None, "promotion_rules": None}
+        else:
+            promotion = best_promotion(promotion_snapshots, vendor_id, order_lines, now=now_utc)
+            if promotion.get("promotion_id"):
+                applied_promo_snap = next((s for s in promotion_snapshots if s.id == promotion["promotion_id"]), None)
+
+        promo_code_applied = (applied_promo_snap.to_dict() or {}).get("promo_code") if applied_promo_snap else None
+        promo_title_applied = (applied_promo_snap.to_dict() or {}).get("title") if applied_promo_snap else None
+
         subtotal = debt
         debt -= promotion["amount_paise"]
         for _, _, _, _, data in documents:
@@ -463,7 +578,10 @@ def _create_orders(payload, lines):
             data.update({"subtotal": gross / 100, "discount_amount": share / 100,
                          "total_price": net / 100, "total_paise": net, "due_amount": net / 100,
                          "promotion_id": promotion["promotion_id"], "promotion_revision": promotion["promotion_revision"],
-                         "promotion_rules": promotion["promotion_rules"], "payment_exempt": net == 0})
+                         "promotion_rules": promotion["promotion_rules"],
+                         "promo_code": promo_code_applied if share > 0 or promotion["promotion_id"] else None,
+                         "promotion_title": promo_title_applied if promotion["promotion_id"] else None,
+                         "payment_exempt": net == 0})
             if debt == 0:
                 data.update({"payment_status": "paid", "due_amount": 0})
         if subtotal > 1_000_000_000:
@@ -478,6 +596,24 @@ def _create_orders(payload, lines):
                     raise KhataError("Order exceeds available Khata limit; request a limit increase first", 409)
         # All related documents were read before the first transaction write.
         timestamp = now_iso()
+        if applied_promo_snap is not None and promotion.get("promotion_id"):
+            p_data = applied_promo_snap.to_dict() or {}
+            u_limit = p_data.get("usage_limit")
+            u_count = int(p_data.get("used_count") or 0)
+            if isinstance(u_limit, int) and u_limit > 0 and u_count >= u_limit:
+                raise KhataError("This offer has reached its usage limit.", 409)
+            tx.update(applied_promo_snap.reference, {"used_count": u_count + 1, "updated_at": timestamp})
+            tx.set(doc("promotion_redemptions", f"{batch_ref.id}_{applied_promo_snap.id}"), {
+                "promotion_id": applied_promo_snap.id,
+                "promo_code": promo_code_applied,
+                "promotion_title": promo_title_applied,
+                "vendor_id": vendor_id,
+                "customer_id": g.user_id,
+                "batch_id": batch_ref.id,
+                "order_ids": [r.id for r in order_refs],
+                "discount_amount": promotion["amount_paise"] / 100,
+                "created_at": timestamp,
+            })
         for ref, item_ref, stock, quantity, data in documents:
             data["lifecycle"] = native_lifecycle()
             tx.create(ref, data)
@@ -490,6 +626,7 @@ def _create_orders(payload, lines):
                     "vendor_id": vendor_id, "count": len(order_refs), "total_price": debt / 100,
                     "subtotal": subtotal / 100, "discount_amount": promotion["amount_paise"] / 100,
                     "promotion_id": promotion["promotion_id"], "promotion_revision": promotion["promotion_revision"],
+                    "promo_code": promo_code_applied, "promotion_title": promo_title_applied,
                     "payment_exempt": debt == 0}
         if method in {"khata", "credit"}:
             response["khata_approval_status"] = "pending"
