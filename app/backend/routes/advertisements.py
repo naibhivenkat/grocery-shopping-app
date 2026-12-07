@@ -7,9 +7,11 @@ from datetime import datetime, timezone
 
 from firebase_admin import firestore
 from flask import Blueprint, g, jsonify
+from google.cloud.firestore_v1.base_query import FieldFilter
 
 from auth_utils import require_role
-from db import AUDIT_LOGS, USERS, col, db, doc, now_iso, to_dict
+from db import AUDIT_LOGS, NOTIFICATIONS, USERS, col, db, doc, now_iso, to_dict
+from notification_delivery import deliver_push, notification_data
 from routes.khata import KhataError, _khata_error, _payload
 from routes.promotions import PromotionError, _date, _id, _image, _text
 
@@ -87,6 +89,46 @@ def list_advertisements():
     return jsonify(values)
 
 
+def _notify_customers_for_advertisement(ad_id, data):
+    now = datetime.now(timezone.utc)
+    if data.get('is_active') is not True or data.get('deleted_at'):
+        return []
+    try:
+        if _date(data.get('ends_at'), 'ends_at') <= now:
+            return []
+    except PromotionError:
+        return []
+    revision = data.get('revision', 1)
+    title = data.get('title') or 'Featured Offer'
+    body = data.get('body') or 'New featured offer available. Tap to view.'
+    events = []
+    pending_writes = []
+    for snap in col(USERS).where(filter=FieldFilter('role', '==', 'customer')).stream():
+        u = snap.to_dict() or {}
+        if u.get('is_suspended') or u.get('notifications_enabled') is False or u.get('promotion_notifications_enabled') is False:
+            continue
+        notif_id = f'cust_ad_{ad_id}_{revision}_{snap.id}'
+        notif_ref = doc(NOTIFICATIONS, notif_id)
+        if notif_ref.get().exists:
+            continue
+        event = {
+            **notification_data(snap.id, 'advertisement', title, body, ad_id),
+            'advertisement_id': ad_id,
+            'image_url': data.get('image_url'),
+        }
+        pending_writes.append((notif_ref, event))
+        events.append(event)
+        if len(events) >= 200:
+            break
+    if pending_writes:
+        @firestore.transactional
+        def persist(tx):
+            for n_ref, n_event in pending_writes:
+                tx.set(n_ref, n_event)
+        persist(db().transaction())
+    return events
+
+
 @advertisements_bp.post('/admin/advertisements')
 @require_role('admin', 'super_admin')
 def create_advertisement():
@@ -107,7 +149,10 @@ def create_advertisement():
                            'actor_id': g.user_id, 'revision': 1, 'created_at': timestamp})
         return {**data, 'uid': ref.id}
 
-    return jsonify(create(db().transaction())), 201
+    created = create(db().transaction())
+    for event in _notify_customers_for_advertisement(ref.id, created):
+        deliver_push(event, lookup=doc)
+    return jsonify(created), 201
 
 
 @advertisements_bp.put('/admin/advertisements/<advertisement_id>')
@@ -137,7 +182,10 @@ def update_advertisement(advertisement_id):
                            'actor_id': g.user_id, 'revision': revision + 1, 'created_at': timestamp})
         return {**data, **changes, 'uid': ref.id}
 
-    return jsonify(update(db().transaction()))
+    updated = update(db().transaction())
+    for event in _notify_customers_for_advertisement(ref.id, updated):
+        deliver_push(event, lookup=doc)
+    return jsonify(updated)
 
 
 @advertisements_bp.delete('/admin/advertisements/<advertisement_id>')

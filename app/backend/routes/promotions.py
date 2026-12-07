@@ -16,7 +16,7 @@ from flask import Blueprint, g, jsonify, request
 from google.cloud.firestore_v1.base_query import FieldFilter
 
 from auth_utils import require_role
-from db import SHOP_ITEMS, USERS, NOTIFICATIONS, col, db, doc, now_iso, to_dict
+from db import CUSTOMER_ORDERS, KHATA_LEDGERS, NOTIFICATIONS, SHOP_ITEMS, USER_FAVORITES, USERS, col, db, doc, now_iso, to_dict
 from notification_delivery import notification_data, deliver_push
 from routes.discounts import RULE_FIELDS, evaluate_promotion, rules
 from routes.khata import KhataError, _money_paise
@@ -594,6 +594,97 @@ def moderation_queue():
     return jsonify(items)
 
 
+def _eligible_customer_ids_for_promotion(vendor_id, city_id):
+    customer_ids = set()
+    for snap in col(CUSTOMER_ORDERS).where(filter=FieldFilter("vendor_id", "==", vendor_id)).stream():
+        cid = (snap.to_dict() or {}).get("customer_id")
+        if cid:
+            customer_ids.add(cid)
+    for snap in col(KHATA_LEDGERS).where(filter=FieldFilter("vendor_id", "==", vendor_id)).stream():
+        cid = (snap.to_dict() or {}).get("customer_id")
+        if cid:
+            customer_ids.add(cid)
+    for snap in col(USER_FAVORITES).where(filter=FieldFilter("vendor_id", "==", vendor_id)).stream():
+        cid = (snap.to_dict() or {}).get("user_id")
+        if cid:
+            customer_ids.add(cid)
+    if city_id and city_id != "default":
+        for snap in col(USERS).where(filter=FieldFilter("city_id", "==", city_id)).stream():
+            u = snap.to_dict() or {}
+            if u.get("role") == "customer":
+                customer_ids.add(snap.id)
+
+    eligible = []
+    for cid in sorted(customer_ids):
+        if cid == vendor_id:
+            continue
+        u_snap = doc(USERS, cid).get()
+        if not u_snap.exists:
+            continue
+        u = u_snap.to_dict() or {}
+        if u.get("is_suspended") or u.get("role") not in {"customer", "vendor", "service"}:
+            continue
+        if u.get("notifications_enabled") is False or u.get("promotion_notifications_enabled") is False:
+            continue
+        eligible.append(cid)
+    return eligible[:200]
+
+
+def _notify_customers_for_promotion(promotion_id, data, revision):
+    now = datetime.now(timezone.utc)
+    try:
+        if data.get("is_paused") or _date(data.get("ends_at"), "ends_at") <= now:
+            return []
+    except PromotionError:
+        return []
+    if data.get("discount_type") == "none":
+        return []
+    vendor_id = data.get("vendor_id")
+    city_id = data.get("city_id")
+    v_snap = doc(USERS, vendor_id).get() if vendor_id else None
+    v_data = v_snap.to_dict() or {} if v_snap and v_snap.exists else {}
+    shop_name = v_data.get("shop_name") or v_data.get("full_name") or data.get("target_name") or "Shop"
+
+    disc_type = data.get("discount_type")
+    disc_val = float(data.get("discount_value") or 0)
+    disc_label = f"{disc_val:g}% OFF" if disc_type == "percentage" else f"₹{disc_val:g} OFF"
+    promo_code = data.get("promo_code")
+    min_order = float(data.get("minimum_order_amount") or 0)
+    if promo_code:
+        title = f"New offer at {shop_name} — {disc_label}"
+        body = f"New promotion code: {promo_code}. {disc_label}"
+        if min_order > 0:
+            body += f" · Minimum purchase ₹{min_order:g}"
+        body += ". Tap to view."
+    else:
+        title = f"New offer at {shop_name} — {disc_label}"
+        body = f"New offer at {shop_name} — {disc_label}. Tap to view."
+
+    events = []
+    pending_writes = []
+    for cid in _eligible_customer_ids_for_promotion(vendor_id, city_id):
+        notif_id = f"cust_promo_{promotion_id}_{revision}_{cid}"
+        notif_ref = doc(NOTIFICATIONS, notif_id)
+        if notif_ref.get().exists:
+            continue
+        event = {
+            **notification_data(cid, "promotion_offer", title, body, promotion_id),
+            "vendor_id": vendor_id,
+            "shop_name": shop_name,
+            "promotion_id": promotion_id,
+            "promo_code": promo_code,
+        }
+        pending_writes.append((notif_ref, event))
+        events.append(event)
+    if pending_writes:
+        @firestore.transactional
+        def persist(tx):
+            for n_ref, n_event in pending_writes:
+                tx.set(n_ref, n_event)
+        persist(db().transaction())
+    return events
+
+
 @promotions_bp.post("/promotions/<promotion_id>/moderation")
 @require_role("admin", "super_admin")
 def moderate_promotion(promotion_id):
@@ -634,8 +725,11 @@ def moderate_promotion(promotion_id):
         event = notification_data(data['vendor_id'], 'promotion_review', 'Promotion ' + decision,
                                   reason or 'Your shop promotion is approved.', promotion_id)
         transaction.set(doc(NOTIFICATIONS, f'promotion_{promotion_id}_{revision}_{decision}'), event)
-        return event
+        return event, data
 
-    event = moderate(db().transaction())
+    event, promo_data = moderate(db().transaction())
     deliver_push(event, lookup=doc)
+    if decision == "approved":
+        for cust_event in _notify_customers_for_promotion(promotion_id, promo_data, revision):
+            deliver_push(cust_event, lookup=doc)
     return jsonify(to_dict(ref.get()))

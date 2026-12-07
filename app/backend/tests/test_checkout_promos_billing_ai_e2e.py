@@ -6,7 +6,7 @@ from unittest.mock import patch
 from flask import Flask
 import auth_utils
 import db as storage
-from routes import ai, billing, khata, promotions, shops
+from routes import ai, advertisements, billing, khata, promotions, shops
 from test_orders_api import OrderStore
 
 
@@ -164,7 +164,7 @@ class CheckoutPromosBillingAiE2ETests(unittest.TestCase):
             patch.object(storage, "doc", self.store.doc),
             patch.object(auth_utils, "decode_token", lambda token: {"sub": token, "role": "vendor" if token.startswith("vendor") else "customer"}),
         ]
-        for module in (ai, billing, promotions, shops):
+        for module in (ai, advertisements, billing, promotions, shops):
             patches.extend([
                 patch.object(module, "doc", self.store.doc),
                 patch.object(module, "col", self.store.col),
@@ -180,6 +180,7 @@ class CheckoutPromosBillingAiE2ETests(unittest.TestCase):
         app = Flask(__name__)
         app.config["TESTING"] = True
         app.register_blueprint(ai.ai_bp)
+        app.register_blueprint(advertisements.advertisements_bp)
         app.register_blueprint(billing.billing_bp)
         app.register_blueprint(promotions.promotions_bp)
         app.register_blueprint(shops.shops_bp)
@@ -351,3 +352,181 @@ class CheckoutPromosBillingAiE2ETests(unittest.TestCase):
         )
         self.assertEqual(far_res.status_code, 200)
         self.assertEqual(far_res.json["suggested_items"], [])
+
+    def test_percentage_discount_table_and_quantity_reduction_revalidation(self):
+        now = datetime.now(timezone.utc)
+        self.store.data[("promotions", "promo-10pct-cap200")] = {
+            "vendor_id": "vendor-1",
+            "shop_id": "vendor-1",
+            "target_type": "shop",
+            "target_name": "Fresh Mart",
+            "title": "10% Off Up To ₹200",
+            "promo_code": "SUMMER10",
+            "discount_type": "percentage",
+            "discount_value": 10,
+            "minimum_order_amount": 500,
+            "maximum_discount_amount": 200,
+            "status": "approved",
+            "is_paused": False,
+            "revision": 1,
+            "approved_revision": 1,
+            "starts_at": (now - timedelta(hours=1)).isoformat(),
+            "ends_at": (now + timedelta(days=5)).isoformat(),
+        }
+        self.store.data[(storage.SHOP_ITEMS, "item-mango")] = {
+            "vendor_id": "vendor-1",
+            "vendor_name": "Fresh Mart",
+            "name": "Mango",
+            "category": "Fruits",
+            "price": 150,
+            "stock_quantity": 5,
+            "is_available": True,
+        }
+        self.store.data[(storage.SHOP_ITEMS, "item-unit50")] = {
+            "vendor_id": "vendor-1",
+            "vendor_name": "Fresh Mart",
+            "name": "Unit50",
+            "category": "Groceries",
+            "price": 50,
+            "stock_quantity": 100,
+            "is_available": True,
+        }
+
+        expected_table = [
+            (9, 450.0, 0.0, 450.0),     # ₹450 -> ineligible
+            (10, 500.0, 50.0, 450.0),   # ₹500 -> ₹50
+            (20, 1000.0, 100.0, 900.0), # ₹1,000 -> ₹100
+            (22, 1100.0, 110.0, 990.0), # ₹1,100 -> ₹110
+            (40, 2000.0, 200.0, 1800.0),# ₹2,000 -> ₹200
+            (60, 3000.0, 200.0, 2800.0),# ₹3,000 -> ₹200 (capped)
+        ]
+        for qty, exp_sub, exp_disc, exp_final in expected_table:
+            res = self.client.post(
+                "/promotions/evaluate",
+                json={"items": [{"item_id": "item-unit50", "quantity": qty}], "promo_code": "SUMMER10"},
+            )
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(res.json["subtotal"], exp_sub)
+            self.assertEqual(res.json["discount_amount"], exp_disc)
+            self.assertEqual(res.json["final_total"], exp_final)
+
+        # Mango 4 kg = ₹600 -> eligible, then reduce to 3 kg = ₹450 -> invalidated
+        self.store.data[("promotions", "promo-mango100")] = {
+            "vendor_id": "vendor-1",
+            "shop_id": "vendor-1",
+            "target_type": "shop",
+            "title": "₹100 Off Min 500",
+            "promo_code": "MANGO100",
+            "discount_type": "fixed",
+            "discount_value": 100,
+            "minimum_order_amount": 500,
+            "status": "approved",
+            "is_paused": False,
+            "revision": 1,
+            "approved_revision": 1,
+            "starts_at": (now - timedelta(hours=1)).isoformat(),
+            "ends_at": (now + timedelta(days=5)).isoformat(),
+        }
+        q4 = self.client.post(
+            "/promotions/evaluate",
+            json={"items": [{"item_id": "item-mango", "quantity": 4}], "promo_code": "MANGO100"},
+        )
+        self.assertEqual(q4.json["discount_amount"], 100.0)
+        q3 = self.client.post(
+            "/promotions/evaluate",
+            json={"items": [{"item_id": "item-mango", "quantity": 3}], "promo_code": "MANGO100"},
+        )
+        self.assertEqual(q3.json["discount_amount"], 0.0)
+        self.assertEqual(q3.json["final_total"], 450.0)
+        self.assertIsNotNone(q3.json["code_error"])
+
+        # Stock boundary & idempotency: 6 kg fails, 5 kg succeeds and decrements stock once
+        over_stock = self.client.post(
+            "/orders/batch",
+            json={"payment_method": "cash", "items": [{"item_id": "item-mango", "quantity": 6}]},
+            headers={**self.headers(), "Idempotency-Key": "mango-over-001"},
+        )
+        self.assertEqual(over_stock.status_code, 422)
+        self.assertIn("Insufficient stock", over_stock.json["detail"])
+
+        ok_stock = self.client.post(
+            "/orders/batch",
+            json={"payment_method": "cash", "items": [{"item_id": "item-mango", "quantity": 5}]},
+            headers={**self.headers(), "Idempotency-Key": "mango-ok-001"},
+        )
+        self.assertEqual(ok_stock.status_code, 201)
+        self.assertEqual(self.store.data[(storage.SHOP_ITEMS, "item-mango")]["stock_quantity"], 0)
+        # Retry with same idempotency key does not fail or decrement twice
+        retry_ok = self.client.post(
+            "/orders/batch",
+            json={"payment_method": "cash", "items": [{"item_id": "item-mango", "quantity": 5}]},
+            headers={**self.headers(), "Idempotency-Key": "mango-ok-001"},
+        )
+        self.assertEqual(retry_ok.status_code, 201)
+
+    def test_customer_notifications_for_approved_promotion_and_advertisement_deduplicated(self):
+        now = datetime.now(timezone.utc)
+        self.store.data[(storage.USERS, "admin-1")] = {"role": "admin"}
+        self.store.data[(storage.CUSTOMER_ORDERS, "past-ord")] = {
+            "vendor_id": "vendor-1",
+            "customer_id": "cust-1",
+            "status": "delivered",
+        }
+        self.store.data[("promotions", "promo-pending")] = {
+            "vendor_id": "vendor-1",
+            "shop_id": "vendor-1",
+            "target_type": "shop",
+            "target_name": "Fresh Mart",
+            "title": "Diwali 10% Off",
+            "promo_code": "DIWALI10",
+            "discount_type": "percentage",
+            "discount_value": 10,
+            "minimum_order_amount": 500,
+            "status": "pending",
+            "is_paused": False,
+            "revision": 1,
+            "approved_revision": None,
+            "starts_at": (now - timedelta(hours=1)).isoformat(),
+            "ends_at": (now + timedelta(days=5)).isoformat(),
+        }
+        with patch.object(promotions, "deliver_push"), \
+             patch.object(advertisements, "deliver_push"):
+            mod = self.client.post(
+                "/promotions/promo-pending/moderation",
+                json={"decision": "approved", "revision": 1},
+                headers={"Authorization": "Bearer admin-1"},
+            )
+            self.assertEqual(mod.status_code, 200)
+            # Customer notification created for cust-1
+            cust_notif = self.store.data.get((storage.NOTIFICATIONS, "cust_promo_promo-pending_1_cust-1"))
+            self.assertIsNotNone(cust_notif)
+            self.assertEqual(cust_notif["type"], "promotion_offer")
+            self.assertEqual(cust_notif["promo_code"], "DIWALI10")
+
+            # Calling _notify_customers_for_promotion again does not duplicate
+            dups = promotions._notify_customers_for_promotion(
+                "promo-pending",
+                self.store.data[("promotions", "promo-pending")],
+                1,
+            )
+            self.assertEqual(dups, [])
+
+            # Creating active advertisement notifies cust-1
+            ad_res = self.client.post(
+                "/admin/advertisements",
+                json={
+                    "title": "Mega Grocery Week",
+                    "body": "Save big across local shops",
+                    "image_url": "https://example.com/ad.png",
+                    "starts_at": (now - timedelta(hours=1)).isoformat(),
+                    "ends_at": (now + timedelta(days=3)).isoformat(),
+                    "is_active": True,
+                    "priority": 10,
+                },
+                headers={"Authorization": "Bearer admin-1"},
+            )
+            self.assertEqual(ad_res.status_code, 201)
+            ad_id = ad_res.json["uid"]
+            ad_notif = self.store.data.get((storage.NOTIFICATIONS, f"cust_ad_{ad_id}_1_cust-1"))
+            self.assertIsNotNone(ad_notif)
+            self.assertEqual(ad_notif["type"], "advertisement")
