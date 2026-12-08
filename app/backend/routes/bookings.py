@@ -12,6 +12,7 @@ from auth_utils import require_auth
 from db import db, col, doc, now_iso, NOTIFICATIONS
 from notification_delivery import notification_data, deliver_push
 from routes.availability import lock_slots_txn, release_slots_txn, validate_selection, _load_availability
+from routes.discounts import evaluate_promotion, resolve_usage_limits
 
 bookings_bp = Blueprint("bookings", __name__)
 
@@ -142,6 +143,9 @@ def create_pending_booking():
     if final_total > 10_000_000:
         return jsonify({"detail": "Booking quote exceeds the payment limit"}), 422
 
+    requested_promo_id = (payload.get("promotion_id") or "").strip() or None
+    requested_promo_code = (payload.get("promo_code") or "").strip().upper() or None
+
     booking_data = {
         "booking_id": booking_id,
         "service_id": service_id,
@@ -153,10 +157,14 @@ def create_pending_booking():
         "duration": duration,
         "pricing_type": svc_data.get("pricing_type", "fixed"),
         "status": "pending_payment",
+        "original_service_price": service_price,
         "service_price": service_price,
         "provider_earning": service_price,
         "platform_fee": platform_fee,
         "tax": tax,
+        "discount_amount": 0.0,
+        "promotion_id": None,
+        "promo_code": None,
         "final_total": final_total,
         "platform_earning": round(final_total - service_price, 2),
         "commission": round(final_total * 0.10, 2),
@@ -182,6 +190,61 @@ def create_pending_booking():
         slots = {slot["time"]: slot for slot in calendar.get("slots", [])}
         if any(time not in slots or slots[time].get("status") != "available" for time in times):
             raise ValueError("Selected slots are unavailable")
+
+        if requested_promo_id or requested_promo_code:
+            matched_snap = None
+            for p_snap in col("promotions").where(filter=FieldFilter("vendor_id", "==", provider_id)).stream():
+                p_data = p_snap.to_dict() or {}
+                if requested_promo_id and p_snap.id == requested_promo_id:
+                    matched_snap = (p_snap.id, p_data)
+                    break
+                if requested_promo_code and (p_data.get("promo_code") or "").upper() == requested_promo_code:
+                    matched_snap = (p_snap.id, p_data)
+                    break
+            if matched_snap is None:
+                raise ValueError("Selected promotion is not valid for this service provider")
+            promo_id_found, promo_data = matched_snap
+            cust_used = 0
+            for r_snap in col("promotion_redemptions").where(filter=FieldFilter("customer_id", "==", requester_id)).stream():
+                r_data = r_snap.to_dict() or {}
+                if r_data.get("promotion_id") == promo_id_found and r_data.get("reversed") is not True:
+                    cust_used += 1
+            is_new_cust = True
+            for b_snap in col(COLL_BOOKINGS).where(filter=FieldFilter("requester_id", "==", requester_id)).stream():
+                b_data = b_snap.to_dict() or {}
+                if b_data.get("provider_id") == provider_id and b_data.get("status") not in {"cancelled"}:
+                    is_new_cust = False
+                    break
+            ok, disc_paise, reason, _, _ = evaluate_promotion(
+                promo_id_found,
+                promo_data,
+                provider_id,
+                [(service_id, _paise(service_price))],
+                now=datetime.now(timezone.utc),
+                customer_redemptions=cust_used,
+                is_new_customer=is_new_cust,
+            )
+            if not ok:
+                raise ValueError(reason or "Promotion is not eligible for this booking")
+            disc_amt = round(disc_paise / 100, 2)
+            net_svc = round(max(0.0, service_price - disc_amt), 2)
+            new_fee = round(net_svc * 0.05, 2)
+            new_tax = round((net_svc + new_fee) * 0.18, 2)
+            new_total = round(net_svc + new_fee + new_tax, 2)
+            booking_data.update({
+                "promotion_id": promo_id_found,
+                "promo_code": promo_data.get("promo_code"),
+                "discount_amount": disc_amt,
+                "discount_paise": disc_paise,
+                "service_price": net_svc,
+                "provider_earning": net_svc,
+                "platform_fee": new_fee,
+                "tax": new_tax,
+                "final_total": new_total,
+                "platform_earning": round(new_total - net_svc, 2),
+                "commission": round(new_total * 0.10, 2),
+            })
+
         transaction.set(doc(COLL_BOOKINGS, booking_id), booking_data)
 
     try:
@@ -269,10 +332,57 @@ def confirm_booking(booking_id):
         if isinstance(paid_paise, bool) or paid_paise != _paise(final_total):
             raise ValueError("Payment amount does not match booking quote")
         requester_info = _get_trusted_user_info(transaction, g.user_id)
+        promo_id = booking.get("promotion_id")
+        promo_ref = doc("promotions", promo_id) if promo_id else None
+        promo_snap = promo_ref.get(transaction=transaction) if promo_ref else None
+        redemp_ref = doc("promotion_redemptions", f"{booking_id}_{promo_id}") if promo_id else None
+        redemp_snap = redemp_ref.get(transaction=transaction) if redemp_ref else None
+
         # Complete every read before locking slots, which schedules writes.
         if not lock_slots_txn(transaction, booking["provider_id"], booking["slot_date"],
                               booking["slot_time"], booking["duration"], booking_id):
             raise ValueError("Slot conflict: Selected time is no longer available")
+
+        if promo_id and promo_snap and redemp_snap and not redemp_snap.exists:
+            if not promo_snap.exists:
+                raise ValueError("Promotion is no longer available")
+            promo_data = promo_snap.to_dict() or {}
+            orig_price = float(booking.get("original_service_price") or service_price)
+            cust_used = 0
+            for r_snap in col("promotion_redemptions").where(filter=FieldFilter("customer_id", "==", g.user_id)).stream():
+                r_data = r_snap.to_dict() or {}
+                if r_data.get("promotion_id") == promo_id and r_data.get("reversed") is not True:
+                    cust_used += 1
+            ok, disc_paise, reason, _, _ = evaluate_promotion(
+                promo_id,
+                promo_data,
+                booking["provider_id"],
+                [(booking["service_id"], _paise(orig_price))],
+                now=datetime.now(timezone.utc),
+                customer_redemptions=cust_used,
+            )
+            if not ok:
+                raise ValueError(reason or "Promotion is no longer eligible")
+            _, _, total_used = resolve_usage_limits(promo_data)
+            analytics = dict(promo_data.get("analytics") or {})
+            analytics["redemptions"] = int(analytics.get("redemptions") or 0) + 1
+            analytics["total_discount_paise"] = int(analytics.get("total_discount_paise") or 0) + int(disc_paise)
+            transaction.set(redemp_ref, {
+                "customer_id": g.user_id,
+                "vendor_id": booking["provider_id"],
+                "promotion_id": promo_id,
+                "booking_id": booking_id,
+                "discount_paise": disc_paise,
+                "discount_amount": round(disc_paise / 100, 2),
+                "reversed": False,
+                "created_at": now_iso(),
+            })
+            transaction.update(promo_ref, {
+                "used_count": int(promo_data.get("used_count") or 0) + 1,
+                "total_used_count": total_used + 1,
+                "analytics": analytics,
+                "updated_at": now_iso(),
+            })
 
         # 4. FINAL STATE & METADATA COMMIT
         updates = {
@@ -525,11 +635,28 @@ def cancel_booking(booking_id):
         if booking.get("status") not in ["pending_payment", "confirmed", "accepted"]:
             raise ValueError("Booking cannot be cancelled from current state")
 
+        promo_id = booking.get("promotion_id")
+        promo_ref = doc("promotions", promo_id) if promo_id else None
+        promo_snap = promo_ref.get(transaction=transaction) if promo_ref else None
+        redemp_ref = doc("promotion_redemptions", f"{booking_id}_{promo_id}") if promo_id else None
+        redemp_snap = redemp_ref.get(transaction=transaction) if redemp_ref else None
+
         if booking.get("status") != "pending_payment":
             release_slots_txn(
                 transaction, booking["provider_id"], booking["slot_date"],
                 booking["slot_time"], booking.get("duration", 60), booking_id,
             )
+        if promo_id and redemp_snap and redemp_snap.exists:
+            r_data = redemp_snap.to_dict() or {}
+            if r_data.get("reversed") is not True:
+                transaction.update(redemp_ref, {"reversed": True, "reversed_at": now_iso()})
+                if promo_snap and promo_snap.exists:
+                    p_data = promo_snap.to_dict() or {}
+                    transaction.update(promo_ref, {
+                        "used_count": max(0, int(p_data.get("used_count") or 0) - 1),
+                        "total_used_count": max(0, int(p_data.get("total_used_count") or p_data.get("used_count") or 0) - 1),
+                        "updated_at": now_iso(),
+                    })
         transaction.update(ref, {"status": "cancelled", "cancelled_by": g.user_id, "updated_at": now_iso()})
 
         return _booking_notice(transaction, booking_id, booking, "cancelled")

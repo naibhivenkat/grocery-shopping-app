@@ -84,14 +84,25 @@ def resolve_usage_limits(promotion):
     return per_user, total, total_used
 
 
-def evaluate_promotion(snapshot_id, promotion, vendor_id, lines, now=None, *, customer_redemptions=0):
+def evaluate_promotion(
+    snapshot_id,
+    promotion,
+    vendor_id,
+    lines,
+    now=None,
+    *,
+    customer_redemptions=0,
+    is_new_customer=None,
+):
     """Evaluate a single promotion against (item_id, gross_paise) lines.
 
     Returns (eligible: bool, discount_paise: int, reason: str | None, normalized: dict | None, eligible_lines: list).
     """
     now = now or datetime.now(timezone.utc)
     if promotion.get('vendor_id') != vendor_id or promotion.get('shop_id') != vendor_id:
-        return False, 0, 'This offer is not valid for this shop.', None, []
+        return False, 0, 'This offer is not valid for this business.', None, []
+    if promotion.get('disabled_by_admin'):
+        return False, 0, 'This offer has been disabled.', None, []
     if promotion.get('status') != 'approved':
         return False, 0, 'This offer is not active yet.', None, []
     if promotion.get('is_paused'):
@@ -99,6 +110,11 @@ def evaluate_promotion(snapshot_id, promotion, vendor_id, lines, now=None, *, cu
     if (type(promotion.get('revision')) is not int
             or promotion.get('approved_revision') != promotion['revision']):
         return False, 0, 'This offer is pending approval.', None, []
+    eligible_audience = promotion.get('eligible_audience') or 'all_customers'
+    if eligible_audience == 'new_customers' and is_new_customer is False:
+        return False, 0, 'This welcome offer is only for new customers.', None, []
+    if eligible_audience == 'existing_customers' and is_new_customer is True:
+        return False, 0, 'This offer is only for existing customers.', None, []
     per_user_limit, total_limit, total_used = resolve_usage_limits(promotion)
     customer_used = int(customer_redemptions or 0)
     if isinstance(per_user_limit, int) and per_user_limit > 0 and customer_used >= per_user_limit:
@@ -118,20 +134,28 @@ def evaluate_promotion(snapshot_id, promotion, vendor_id, lines, now=None, *, cu
         return False, 0, 'This offer has expired.', None, []
     try:
         normalized = {**rules(promotion), 'target_type': promotion.get('target_type'),
-                      'product_id': promotion.get('product_id'), 'shop_id': vendor_id,
+                      'product_id': promotion.get('product_id'),
+                      'service_id': promotion.get('service_id'),
+                      'shop_id': vendor_id,
                       'promo_code': promotion.get('promo_code'),
                       'title': promotion.get('title')}
     except KhataError as exc:
         return False, 0, exc.detail, None, []
     if normalized['discount_type'] == 'none':
         return False, 0, 'Advertising-only offer has no checkout discount.', normalized, []
-    if promotion.get('target_type') == 'shop':
+    target_type = promotion.get('target_type')
+    if target_type in {'shop', 'provider'}:
         eligible = list(lines)
-    elif promotion.get('target_type') == 'product':
+    elif target_type == 'product':
         eligible = [line for line in lines if line[0] == promotion.get('product_id')]
         if not eligible:
             target_name = promotion.get('target_name') or 'the promoted product'
             return False, 0, f'Add {target_name} to your cart to use this offer.', normalized, []
+    elif target_type == 'service':
+        eligible = [line for line in lines if line[0] == promotion.get('service_id')]
+        if not eligible:
+            target_name = promotion.get('target_name') or 'the promoted service'
+            return False, 0, f'Select {target_name} to use this offer.', normalized, []
     else:
         return False, 0, 'Unsupported promotion target.', normalized, []
     gross = sum(amount for _, amount in eligible)
@@ -156,7 +180,7 @@ def evaluate_promotion(snapshot_id, promotion, vendor_id, lines, now=None, *, cu
     return True, discount, None, normalized, eligible
 
 
-def best_promotion(snapshots, vendor_id, lines, now=None, *, include_coded=False, customer_redemptions_by_promo=None):
+def best_promotion(snapshots, vendor_id, lines, now=None, *, include_coded=False, customer_redemptions_by_promo=None, is_new_customer=None):
     """Caller reads promotions inside the same stock/order transaction."""
     now = now or datetime.now(timezone.utc)
     choices = []
@@ -172,6 +196,7 @@ def best_promotion(snapshots, vendor_id, lines, now=None, *, include_coded=False
             lines,
             now=now,
             customer_redemptions=redemptions_map.get(snapshot.id, 0),
+            is_new_customer=is_new_customer,
         )
         if ok and discount:
             choices.append((discount, snapshot.id, promotion['revision'], normalized, eligible))
