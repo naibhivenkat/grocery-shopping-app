@@ -519,16 +519,30 @@ def _create_orders(payload, lines):
                 **({"khata_approval_status": "pending", "khata_request_id": batch_ref.id} if method in {"khata", "credit"} else {}),
                 "created_at": now_iso(), "updated_at": now_iso(),
             }))
-        promotion_snapshots = list(tx.get(col("promotions").where(filter=FieldFilter("vendor_id", "==", vendor_id))))
+        biz_promo_snaps = list(tx.get(col("promotions").where(filter=FieldFilter("vendor_id", "==", vendor_id))))
+        plat_promo_snaps = list(tx.get(col("promotions").where(filter=FieldFilter("target_type", "==", "platform"))))
+        promo_by_id = {s.id: s for s in biz_promo_snaps}
+        for ps in plat_promo_snaps:
+            promo_by_id.setdefault(ps.id, ps)
+        promotion_snapshots = list(promo_by_id.values())
         customer_redemption_snaps = list(tx.get(col("promotion_redemptions").where(filter=FieldFilter("customer_id", "==", g.user_id))))
         customer_redemptions_by_promo = {}
         for r_snap in customer_redemption_snaps:
             r_data = r_snap.to_dict() or {}
-            if r_data.get("vendor_id") != vendor_id or r_data.get("reversed") is True:
+            if r_data.get("reversed") is True:
                 continue
             pid = r_data.get("promotion_id")
             if pid:
                 customer_redemptions_by_promo[pid] = customer_redemptions_by_promo.get(pid, 0) + 1
+        prior_orders = list(tx.get(col(CUSTOMER_ORDERS).where(filter=FieldFilter("customer_id", "==", g.user_id))))
+        is_new_shop_customer = not any(
+            (o.to_dict() or {}).get("vendor_id") == vendor_id and (o.to_dict() or {}).get("status") not in {"cancelled", "rejected"}
+            for o in prior_orders
+        )
+        is_new_platform_customer = not any(
+            (o.to_dict() or {}).get("status") not in {"cancelled", "rejected"}
+            for o in prior_orders
+        )
         order_lines = [(data["item_id"], data["total_paise"]) for _, _, _, _, data in documents]
         now_utc = datetime.datetime.now(datetime.timezone.utc)
         applied_promo_snap = None
@@ -538,6 +552,7 @@ def _create_orders(payload, lines):
                 raise KhataError(f"Promotion code '{requested_code}' is not valid for this shop", 422)
             applied_promo_snap = matched[0]
             promo_dict = applied_promo_snap.to_dict() or {}
+            is_plat = promo_dict.get("target_type") == "platform" or promo_dict.get("owner_role") == "admin"
             ok, disc_paise, reason, normalized, eligible = evaluate_promotion(
                 applied_promo_snap.id,
                 promo_dict,
@@ -545,6 +560,7 @@ def _create_orders(payload, lines):
                 order_lines,
                 now=now_utc,
                 customer_redemptions=customer_redemptions_by_promo.get(applied_promo_snap.id, 0),
+                is_new_customer=is_new_platform_customer if is_plat else is_new_shop_customer,
             )
             if not ok:
                 raise KhataError(reason or f"Promotion code '{requested_code}' cannot be applied", 422)
@@ -561,6 +577,7 @@ def _create_orders(payload, lines):
                 raise KhataError("Selected promotion was not found", 422)
             applied_promo_snap = matched[0]
             promo_dict = applied_promo_snap.to_dict() or {}
+            is_plat = promo_dict.get("target_type") == "platform" or promo_dict.get("owner_role") == "admin"
             ok, disc_paise, reason, normalized, eligible = evaluate_promotion(
                 applied_promo_snap.id,
                 promo_dict,
@@ -568,6 +585,7 @@ def _create_orders(payload, lines):
                 order_lines,
                 now=now_utc,
                 customer_redemptions=customer_redemptions_by_promo.get(applied_promo_snap.id, 0),
+                is_new_customer=is_new_platform_customer if is_plat else is_new_shop_customer,
             )
             if not ok:
                 raise KhataError(reason or "Selected promotion is not eligible", 422)
@@ -581,18 +599,31 @@ def _create_orders(payload, lines):
         elif skip_auto_promo:
             promotion = {"amount_paise": 0, "shares": {}, "promotion_id": None, "promotion_revision": None, "promotion_rules": None}
         else:
-            promotion = best_promotion(
-                promotion_snapshots,
+            biz_only = [s for s in promotion_snapshots if (s.to_dict() or {}).get("target_type") != "platform"]
+            plat_only = [s for s in promotion_snapshots if (s.to_dict() or {}).get("target_type") == "platform"]
+            best_biz = best_promotion(
+                biz_only,
                 vendor_id,
                 order_lines,
                 now=now_utc,
                 customer_redemptions_by_promo=customer_redemptions_by_promo,
+                is_new_customer=is_new_shop_customer,
             )
+            best_plat = best_promotion(
+                plat_only,
+                vendor_id,
+                order_lines,
+                now=now_utc,
+                customer_redemptions_by_promo=customer_redemptions_by_promo,
+                is_new_customer=is_new_platform_customer,
+            )
+            promotion = best_plat if best_plat["amount_paise"] > best_biz["amount_paise"] else best_biz
             if promotion.get("promotion_id"):
                 applied_promo_snap = next((s for s in promotion_snapshots if s.id == promotion["promotion_id"]), None)
 
         promo_code_applied = (applied_promo_snap.to_dict() or {}).get("promo_code") if applied_promo_snap else None
         promo_title_applied = (applied_promo_snap.to_dict() or {}).get("title") if applied_promo_snap else None
+        funding_source_applied = (promotion.get("promotion_rules") or {}).get("funding_source") if promotion.get("promotion_id") else None
 
         subtotal = debt
         debt -= promotion["amount_paise"]
@@ -604,6 +635,7 @@ def _create_orders(payload, lines):
                          "total_price": net / 100, "total_paise": net, "due_amount": net / 100,
                          "promotion_id": promotion["promotion_id"], "promotion_revision": promotion["promotion_revision"],
                          "promotion_rules": promotion["promotion_rules"],
+                         "funding_source": funding_source_applied,
                          "promo_code": promo_code_applied if share > 0 or promotion["promotion_id"] else None,
                          "promotion_title": promo_title_applied if promotion["promotion_id"] else None,
                          "payment_exempt": net == 0})

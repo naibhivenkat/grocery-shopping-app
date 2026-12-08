@@ -161,6 +161,7 @@ class UnifiedCampaignTests(unittest.TestCase):
             patch.object(storage, "col", self.store.col),
             patch.object(storage, "db", lambda: self.store),
             patch.object(auth_utils, "decode_token", decode_test_token),
+            patch.object(promotions, "decode_token", decode_test_token),
             patch.object(auth_utils, "col", self.store.col),
             patch.object(promotions, "doc", self.store.doc),
             patch.object(promotions, "col", self.store.col),
@@ -476,6 +477,127 @@ class UnifiedCampaignTests(unittest.TestCase):
             results = list(pool.map(track, range(4)))
         self.assertEqual(sum(1 for r in results if r), 1)
         self.assertEqual(self.store.data[("promotions", cid)]["analytics"]["clicks"], 1)
+
+    def test_admin_platform_festival_and_welcome_campaigns(self):
+        starts_at, ends_at = self._window()
+        # Vendor cannot call /admin/campaigns or set platform_funded
+        self.assertEqual(
+            self.client.post(
+                "/admin/campaigns",
+                json={"title": "Fake", "target_type": "platform", "discount_type": "percentage", "discount_value": 10, "starts_at": starts_at, "ends_at": ends_at},
+                headers=self._headers("vendor-1"),
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/campaigns",
+                json={"title": "Fake", "target_type": "shop", "funding_source": "platform_funded", "discount_type": "percentage", "discount_value": 10, "starts_at": starts_at, "ends_at": ends_at},
+                headers=self._headers("vendor-1"),
+            ).status_code,
+            403,
+        )
+
+        # Admin creates FESTIVE SALE (10%, min ₹500, cap ₹200, FESTIVE10)
+        fest = self.client.post(
+            "/admin/campaigns",
+            json={
+                "title": "FESTIVE SALE",
+                "body": "Platform festival discount",
+                "target_type": "platform",
+                "campaign_category": "festival_campaign",
+                "campaign_type": "platform_festival",
+                "campaign_kind": "promotion_only",
+                "funding_source": "platform_funded",
+                "scope": "platform_wide",
+                "discount_type": "percentage",
+                "discount_value": 10,
+                "minimum_order_amount": 500,
+                "maximum_discount_amount": 200,
+                "promo_code": "FESTIVE10",
+                "per_user_usage_limit": 2,
+                "starts_at": starts_at,
+                "ends_at": ends_at,
+            },
+            headers=self._headers("admin-1"),
+        )
+        self.assertEqual(fest.status_code, 201)
+        self.assertEqual(fest.json["status"], "approved")
+        self.assertEqual(fest.json["funding_source"], "platform_funded")
+
+        # Seed a shop item (₹1000) for vendor-1
+        self.store.data[("shop_items", "item-1000")] = {
+            "uid": "item-1000",
+            "vendor_id": "vendor-1",
+            "name": "Festival Pack",
+            "price": 1000,
+            "stock_quantity": 20,
+            "is_available": True,
+        }
+
+        # ₹1,000 purchase -> ₹100 discount; ₹3,000 purchase -> ₹200 cap
+        ev_1k = self.client.post(
+            "/campaigns/evaluate",
+            json={"items": [{"item_id": "item-1000", "quantity": 1}], "promo_code": "FESTIVE10"},
+            headers=self._headers("cust-1"),
+        )
+        self.assertEqual(ev_1k.status_code, 200)
+        self.assertEqual(ev_1k.json["discount_amount"], 100.0)
+        self.assertEqual(ev_1k.json["final_total"], 900.0)
+
+        ev_3k = self.client.post(
+            "/campaigns/evaluate",
+            json={"items": [{"item_id": "item-1000", "quantity": 3}], "promo_code": "FESTIVE10"},
+            headers=self._headers("cust-1"),
+        )
+        self.assertEqual(ev_3k.status_code, 200)
+        self.assertEqual(ev_3k.json["discount_amount"], 200.0)
+        self.assertEqual(ev_3k.json["final_total"], 2800.0)
+
+        # Admin creates WELCOME50 for new_customers only
+        welcome = self.client.post(
+            "/admin/campaigns",
+            json={
+                "title": "WELCOME50",
+                "target_type": "platform",
+                "campaign_category": "welcome_campaign",
+                "campaign_type": "platform_welcome",
+                "campaign_kind": "promotion_only",
+                "funding_source": "platform_funded",
+                "eligible_audience": "new_customers",
+                "discount_type": "fixed",
+                "discount_value": 50,
+                "minimum_order_amount": 200,
+                "promo_code": "WELCOME50",
+                "per_user_usage_limit": 1,
+                "starts_at": starts_at,
+                "ends_at": ends_at,
+            },
+            headers=self._headers("admin-1"),
+        )
+        self.assertEqual(welcome.status_code, 201)
+
+        # New customer gets ₹50 off; existing customer (with prior order) is rejected
+        ev_new = self.client.post(
+            "/campaigns/evaluate",
+            json={"items": [{"item_id": "item-1000", "quantity": 1}], "promo_code": "WELCOME50"},
+            headers=self._headers("cust-1"),
+        )
+        self.assertEqual(ev_new.json["discount_amount"], 50.0)
+
+        self.store.data[("customer_orders", "ord-prior")] = {
+            "uid": "ord-prior",
+            "customer_id": "cust-1",
+            "vendor_id": "vendor-other",
+            "status": "delivered",
+        }
+        ev_existing = self.client.post(
+            "/campaigns/evaluate",
+            json={"items": [{"item_id": "item-1000", "quantity": 1}], "promo_code": "WELCOME50"},
+            headers=self._headers("cust-1"),
+        )
+        self.assertEqual(ev_existing.json["discount_amount"], 0.0)
+        self.assertIn("new customers", ev_existing.json["code_error"])
 
 
 if __name__ == "__main__":

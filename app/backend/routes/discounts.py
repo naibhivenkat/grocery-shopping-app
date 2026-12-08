@@ -93,14 +93,21 @@ def evaluate_promotion(
     *,
     customer_redemptions=0,
     is_new_customer=None,
+    line_categories=None,
 ):
     """Evaluate a single promotion against (item_id, gross_paise) lines.
 
     Returns (eligible: bool, discount_paise: int, reason: str | None, normalized: dict | None, eligible_lines: list).
     """
     now = now or datetime.now(timezone.utc)
-    if promotion.get('vendor_id') != vendor_id or promotion.get('shop_id') != vendor_id:
+    target_type = promotion.get('target_type')
+    is_platform = target_type == 'platform' or promotion.get('owner_role') == 'admin'
+    if not is_platform and (promotion.get('vendor_id') != vendor_id or promotion.get('shop_id') != vendor_id):
         return False, 0, 'This offer is not valid for this business.', None, []
+    if is_platform:
+        eligible_shops = promotion.get('eligible_shop_ids') or []
+        if eligible_shops and vendor_id not in eligible_shops:
+            return False, 0, 'This campaign is not valid for this business.', None, []
     if promotion.get('disabled_by_admin'):
         return False, 0, 'This offer has been disabled.', None, []
     if promotion.get('status') != 'approved':
@@ -133,19 +140,40 @@ def evaluate_promotion(
     if now >= ends:
         return False, 0, 'This offer has expired.', None, []
     try:
-        normalized = {**rules(promotion), 'target_type': promotion.get('target_type'),
+        funding_source = promotion.get('funding_source') or (
+            'platform_funded' if is_platform else ('provider_funded' if target_type in {'provider', 'service'} else 'shop_funded')
+        )
+        normalized = {**rules(promotion), 'target_type': target_type,
                       'product_id': promotion.get('product_id'),
                       'service_id': promotion.get('service_id'),
                       'shop_id': vendor_id,
                       'promo_code': promotion.get('promo_code'),
-                      'title': promotion.get('title')}
+                      'title': promotion.get('title'),
+                      'funding_source': funding_source}
     except KhataError as exc:
         return False, 0, exc.detail, None, []
     if normalized['discount_type'] == 'none':
         return False, 0, 'Advertising-only offer has no checkout discount.', normalized, []
-    target_type = promotion.get('target_type')
     if target_type in {'shop', 'provider'}:
         eligible = list(lines)
+    elif target_type == 'platform':
+        eligible_products = set(promotion.get('eligible_product_ids') or [])
+        eligible_services = set(promotion.get('eligible_service_ids') or [])
+        eligible_cats = {str(c).strip().lower() for c in (promotion.get('eligible_categories') or []) if str(c).strip()}
+        eligible = []
+        for line in lines:
+            lid = line[0]
+            if eligible_products and lid not in eligible_products:
+                continue
+            if eligible_services and lid not in eligible_services:
+                continue
+            if eligible_cats and line_categories is not None:
+                cat = str(line_categories.get(lid) or '').strip().lower()
+                if cat not in eligible_cats:
+                    continue
+            eligible.append(line)
+        if not eligible:
+            return False, 0, 'No items in your cart qualify for this campaign.', normalized, []
     elif target_type == 'product':
         eligible = [line for line in lines if line[0] == promotion.get('product_id')]
         if not eligible:

@@ -193,7 +193,9 @@ def create_pending_booking():
 
         if requested_promo_id or requested_promo_code:
             matched_snap = None
-            for p_snap in col("promotions").where(filter=FieldFilter("vendor_id", "==", provider_id)).stream():
+            candidates = list(col("promotions").where(filter=FieldFilter("vendor_id", "==", provider_id)).stream())
+            candidates.extend(list(col("promotions").where(filter=FieldFilter("target_type", "==", "platform")).stream()))
+            for p_snap in candidates:
                 p_data = p_snap.to_dict() or {}
                 if requested_promo_id and p_snap.id == requested_promo_id:
                     matched_snap = (p_snap.id, p_data)
@@ -209,13 +211,14 @@ def create_pending_booking():
                 r_data = r_snap.to_dict() or {}
                 if r_data.get("promotion_id") == promo_id_found and r_data.get("reversed") is not True:
                     cust_used += 1
+            is_plat = promo_data.get("target_type") == "platform" or promo_data.get("owner_role") == "admin"
             is_new_cust = True
             for b_snap in col(COLL_BOOKINGS).where(filter=FieldFilter("requester_id", "==", requester_id)).stream():
                 b_data = b_snap.to_dict() or {}
-                if b_data.get("provider_id") == provider_id and b_data.get("status") not in {"cancelled"}:
+                if (is_plat or b_data.get("provider_id") == provider_id) and b_data.get("status") not in {"cancelled"}:
                     is_new_cust = False
                     break
-            ok, disc_paise, reason, _, _ = evaluate_promotion(
+            ok, disc_paise, reason, normalized_rules, _ = evaluate_promotion(
                 promo_id_found,
                 promo_data,
                 provider_id,
@@ -233,6 +236,7 @@ def create_pending_booking():
             new_total = round(net_svc + new_fee + new_tax, 2)
             booking_data.update({
                 "promotion_id": promo_id_found,
+                "funding_source": (normalized_rules or {}).get("funding_source"),
                 "promo_code": promo_data.get("promo_code"),
                 "discount_amount": disc_amt,
                 "discount_paise": disc_paise,
@@ -367,6 +371,7 @@ def confirm_booking(booking_id):
             analytics = dict(promo_data.get("analytics") or {})
             analytics["redemptions"] = int(analytics.get("redemptions") or 0) + 1
             analytics["total_discount_paise"] = int(analytics.get("total_discount_paise") or 0) + int(disc_paise)
+            analytics["revenue_impact_paise"] = int(analytics.get("revenue_impact_paise") or 0) + _paise(final_total)
             transaction.set(redemp_ref, {
                 "customer_id": g.user_id,
                 "vendor_id": booking["provider_id"],

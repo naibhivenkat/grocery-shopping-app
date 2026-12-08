@@ -45,25 +45,52 @@ CAMPAIGN_TYPES = {
     "service_provider_advertisement",
     "service_booking_discount",
     "service_provider_welcome_offer",
+    "platform_festival",
+    "platform_welcome",
+    "platform_seasonal",
+    "featured_banner",
+    "service_discount",
 }
-CAMPAIGN_KINDS = {"advertisement_only", "advertisement_with_promotion", "promotion_only"}
+CAMPAIGN_CATEGORIES = {
+    "advertisement_only",
+    "promotional_advertisement",
+    "discount_campaign",
+    "festival_campaign",
+    "welcome_campaign",
+    "seasonal_campaign",
+    "shop_campaign",
+    "product_campaign",
+    "service_provider_campaign",
+    "service_campaign",
+    "platform_wide",
+}
+CAMPAIGN_KINDS = {"advertisement_only", "advertisement_with_promotion", "promotion_only", "advertisement", "promotion"}
 ELIGIBLE_AUDIENCES = {"all_customers", "new_customers", "existing_customers"}
 TARGET_AUDIENCES = {"customer", "vendor", "service", "all_users"}
-PLACEMENTS = {"home_carousel", "shop_banner", "product_badge", "service_discovery", "service_details", "all"}
+PLACEMENTS = {"home_carousel", "home_banner", "shop_banner", "product_badge", "service_discovery", "service_details", "cart", "checkout", "all"}
+FUNDING_SOURCES = {"platform_funded", "shop_funded", "provider_funded"}
+SCOPES = {"platform_wide", "selected_shops", "selected_products", "selected_services", "selected_categories"}
 
 CONTENT_FIELDS = {
     "target_type", "shop_id", "product_id", "service_id",
     "title", "body", "image_url", "starts_at", "ends_at", "promo_code",
     "usage_limit", "per_user_usage_limit", "total_usage_limit",
-    "campaign_kind", "campaign_type", "eligible_audience", "target_audience",
+    "campaign_kind", "campaign_type", "campaign_category", "eligible_audience", "target_audience",
     "placement", "is_draft",
 } | RULE_FIELDS
-CAMPAIGN_CONTENT_FIELDS = CONTENT_FIELDS | {"city_id"}
+ADMIN_CAMPAIGN_FIELDS = {
+    "city_id", "eligible_shop_ids", "eligible_product_ids", "eligible_service_ids",
+    "eligible_categories", "funding_source", "priority", "internal_notes",
+    "combinable", "scope",
+}
+CAMPAIGN_CONTENT_FIELDS = CONTENT_FIELDS | ADMIN_CAMPAIGN_FIELDS
 PUBLIC_FIELDS = {
     "uid", "target_type", "shop_id", "product_id", "service_id",
     "city_id", "title", "body", "image_url", "starts_at", "ends_at",
-    "target_name", "owner_role", "campaign_kind", "campaign_type",
-    "eligible_audience", "target_audience", "placement",
+    "target_name", "owner_role", "campaign_kind", "campaign_type", "campaign_category",
+    "eligible_audience", "target_audience", "placement", "funding_source", "scope",
+    "eligible_shop_ids", "eligible_product_ids", "eligible_service_ids", "eligible_categories",
+    "priority", "combinable",
     "promo_code", "usage_limit", "used_count",
     "per_user_usage_limit", "total_usage_limit", "total_used_count",
     "analytics",
@@ -159,6 +186,19 @@ def _account(*roles):
 def _target(content, vendor_id, vendor):
     role = vendor.get("role")
     target_type = content.get("target_type")
+    if role in {"admin", "super_admin"} and target_type == "platform":
+        city_id = content.get("city_id") or "all"
+        if city_id != "all":
+            _id(city_id, "city_id")
+        return {
+            "target_type": "platform",
+            "shop_id": "platform",
+            "product_id": None,
+            "service_id": None,
+            "city_id": city_id,
+            "target_name": "LocalShop Platform",
+            "owner_role": "admin",
+        }
     if not isinstance(target_type, str) or target_type not in {"shop", "product", "provider", "service"}:
         raise PromotionError("target_type must be shop, product, provider, or service")
     if target_type in {"shop", "product"} and role != "vendor":
@@ -342,6 +382,75 @@ def _content(content, vendor_id, vendor):
         placement = "service_discovery" if tt in {"provider", "service"} else "all"
 
     is_draft = bool(content.get("is_draft") is True)
+    role = vendor.get("role")
+    is_admin = role in {"admin", "super_admin"}
+    tt = target_info["target_type"]
+
+    campaign_category = content.get("campaign_category")
+    if campaign_category is not None:
+        if not isinstance(campaign_category, str) or campaign_category not in CAMPAIGN_CATEGORIES:
+            raise PromotionError("Invalid campaign_category")
+    else:
+        if tt == "platform":
+            campaign_category = "platform_wide"
+        elif campaign_kind == "advertisement_only":
+            campaign_category = "advertisement_only"
+        elif tt == "product":
+            campaign_category = "product_campaign"
+        elif tt == "service":
+            campaign_category = "service_campaign"
+        elif tt == "provider":
+            campaign_category = "service_provider_campaign"
+        else:
+            campaign_category = "shop_campaign"
+
+    funding_source = content.get("funding_source")
+    if funding_source is not None:
+        if not isinstance(funding_source, str) or funding_source not in FUNDING_SOURCES:
+            raise PromotionError("Invalid funding_source")
+        if funding_source == "platform_funded" and not is_admin:
+            raise PromotionError("Only admins can create platform-funded campaigns", 403)
+    else:
+        funding_source = (
+            "platform_funded" if tt == "platform" else ("provider_funded" if tt in {"provider", "service"} else "shop_funded")
+        )
+
+    scope = content.get("scope")
+    if scope is not None:
+        if not isinstance(scope, str) or scope not in SCOPES:
+            raise PromotionError("Invalid scope")
+        if scope == "platform_wide" and not is_admin:
+            raise PromotionError("Only admins can create platform-wide campaigns", 403)
+    else:
+        scope = "platform_wide" if tt == "platform" else ("selected_products" if tt == "product" else ("selected_services" if tt == "service" else "selected_shops"))
+
+    priority = content.get("priority", 0)
+    if priority is None:
+        priority = 0
+    if isinstance(priority, bool) or not isinstance(priority, int) or not 0 <= priority <= 1000:
+        raise PromotionError("priority must be an integer from 0 to 1000")
+
+    def _id_list(field):
+        raw = content.get(field)
+        if raw in (None, ""):
+            return []
+        if not isinstance(raw, list) or len(raw) > 200:
+            raise PromotionError(f"{field} must be a list of at most 200 identifiers")
+        return [_id(x, field) for x in raw]
+
+    eligible_shop_ids = _id_list("eligible_shop_ids") if is_admin else []
+    eligible_product_ids = _id_list("eligible_product_ids") if is_admin else []
+    eligible_service_ids = _id_list("eligible_service_ids") if is_admin else []
+    raw_cats = content.get("eligible_categories")
+    eligible_categories = []
+    if raw_cats not in (None, ""):
+        if not isinstance(raw_cats, list) or len(raw_cats) > 50:
+            raise PromotionError("eligible_categories must be a list of at most 50 categories")
+        eligible_categories = [str(c).strip()[:80] for c in raw_cats if str(c).strip()]
+
+    combinable = bool(content.get("combinable") is True)
+    internal_notes = _text(content.get("internal_notes"), "internal_notes", 1000) if is_admin else None
+
     return {
         **discount_rules, **target_info,
         "title": _text(content.get("title"), "title", 100, required=True),
@@ -353,9 +462,19 @@ def _content(content, vendor_id, vendor):
         "usage_limit": total_limit,
         "campaign_kind": campaign_kind,
         "campaign_type": campaign_type,
+        "campaign_category": campaign_category,
         "eligible_audience": eligible_audience,
         "target_audience": target_audience,
         "placement": placement,
+        "funding_source": funding_source,
+        "scope": scope,
+        "priority": priority,
+        "combinable": combinable,
+        "eligible_shop_ids": eligible_shop_ids,
+        "eligible_product_ids": eligible_product_ids,
+        "eligible_service_ids": eligible_service_ids,
+        "eligible_categories": eligible_categories,
+        **({"internal_notes": internal_notes} if internal_notes else {}),
         "is_draft": is_draft,
         "starts_at": starts.isoformat(), "ends_at": ends.isoformat(),
     }
@@ -499,21 +618,32 @@ def list_available_promotions():
         raise PromotionError("limit must be an integer from 1 to 100")
     query = col(PROMOTIONS).where(filter=FieldFilter("status", "==", "approved"))
     if shop_id:
-        query = query.where(filter=FieldFilter("shop_id", "==", shop_id))
-    elif city_id:
-        query = query.where(filter=FieldFilter("city_id", "==", city_id))
+        snaps = list(query.where(filter=FieldFilter("shop_id", "==", shop_id)).stream())
+        platform_snaps = list(col(PROMOTIONS).where(filter=FieldFilter("target_type", "==", "platform")).stream())
+        seen = {s.id for s in snaps}
+        for ps in platform_snaps:
+            if ps.id not in seen:
+                p_data = ps.to_dict() or {}
+                e_shops = p_data.get("eligible_shop_ids") or []
+                if p_data.get("status") == "approved" and (not e_shops or shop_id in e_shops):
+                    snaps.append(ps)
+    else:
+        snaps = list(query.stream())
     now = datetime.now(timezone.utc)
     items = []
-    for snapshot in query.stream():
+    for snapshot in snaps:
         data = to_dict(snapshot)
+        if city_id and not shop_id and data.get("city_id") not in {city_id, "all", "default", None, ""}:
+            continue
         if target_type_filter and data.get("target_type") != target_type_filter:
             continue
         if placement_filter and data.get("placement") not in {placement_filter, "all", None}:
             continue
-        if _currently_valid(data, now) and _visible_target(data):
+        if _currently_valid(data, now) and (_visible_target(data) if data.get("target_type") != "platform" else True):
             items.append({key: data.get(key) for key in PUBLIC_FIELDS})
             if len(items) >= limit:
                 break
+    items.sort(key=lambda x: (-int(x.get("priority") or 0), x.get("starts_at") or ""))
     return jsonify(items)
 
 
@@ -540,13 +670,13 @@ def _optional_authenticated_customer_id():
             return None
 
 
-def _customer_redemptions_for_vendor(customer_id, vendor_id):
+def _customer_redemptions_for_vendor(customer_id, vendor_id=None):
     if not customer_id:
         return {}
     counts = {}
     for snap in col(PROMOTION_REDEMPTIONS).where(filter=FieldFilter("customer_id", "==", customer_id)).stream():
         data = snap.to_dict() or {}
-        if data.get("vendor_id") != vendor_id or data.get("reversed") is True:
+        if data.get("reversed") is True:
             continue
         pid = data.get("promotion_id")
         if pid:
@@ -584,16 +714,16 @@ def _applied_payload(uid, promo, normalized, disc_paise, selection_mode):
     }
 
 
-def _is_new_customer_for_business(customer_id, vendor_id):
+def _is_new_customer_for_business(customer_id, vendor_id, *, is_platform=False):
     if not customer_id:
         return None
     for snap in col(CUSTOMER_ORDERS).where(filter=FieldFilter("customer_id", "==", customer_id)).stream():
         data = snap.to_dict() or {}
-        if data.get("vendor_id") == vendor_id and data.get("status") not in {"cancelled", "rejected"}:
+        if (is_platform or data.get("vendor_id") == vendor_id) and data.get("status") not in {"cancelled", "rejected"}:
             return False
     for snap in col(COLL_BOOKINGS).where(filter=FieldFilter("requester_id", "==", customer_id)).stream():
         data = snap.to_dict() or {}
-        if data.get("provider_id") == vendor_id and data.get("status") not in {"cancelled"}:
+        if (is_platform or data.get("provider_id") == vendor_id) and data.get("status") not in {"cancelled"}:
             return False
     return True
 
@@ -680,8 +810,14 @@ def evaluate_cart_promotions():
     now = datetime.now(timezone.utc)
     customer_id = _optional_authenticated_customer_id()
     redemptions_map = _customer_redemptions_for_vendor(customer_id, vendor_id)
-    is_new_cust = _is_new_customer_for_business(customer_id, vendor_id)
-    snaps = list(col(PROMOTIONS).where(filter=FieldFilter("vendor_id", "==", vendor_id)).stream())
+    is_new_biz = _is_new_customer_for_business(customer_id, vendor_id, is_platform=False)
+    is_new_platform = _is_new_customer_for_business(customer_id, vendor_id, is_platform=True)
+    biz_snaps = list(col(PROMOTIONS).where(filter=FieldFilter("vendor_id", "==", vendor_id)).stream())
+    plat_snaps = list(col(PROMOTIONS).where(filter=FieldFilter("target_type", "==", "platform")).stream())
+    snaps_by_id = {s.id: s for s in biz_snaps}
+    for ps in plat_snaps:
+        snaps_by_id.setdefault(ps.id, ps)
+    snaps = list(snaps_by_id.values())
 
     available_offers = []
     applied_offer = None
@@ -693,6 +829,7 @@ def evaluate_cart_promotions():
     for snap in snaps:
         promo = snap.to_dict() or {}
         customer_used = redemptions_map.get(snap.id, 0)
+        is_plat = promo.get("target_type") == "platform" or promo.get("owner_role") == "admin"
         ok, disc_paise, reason, normalized, _ = evaluate_promotion(
             snap.id,
             promo,
@@ -700,7 +837,7 @@ def evaluate_cart_promotions():
             lines,
             now=now,
             customer_redemptions=customer_used,
-            is_new_customer=is_new_cust,
+            is_new_customer=is_new_platform if is_plat else is_new_biz,
         )
         if requested_code and (promo.get("promo_code") or "").upper() == requested_code:
             matched_code_snap = (snap, promo, ok, disc_paise, reason, normalized)
@@ -1000,29 +1137,36 @@ def moderation_queue():
     return jsonify(items)
 
 
-def _eligible_customer_ids_for_promotion(vendor_id, city_id):
+def _eligible_customer_ids_for_promotion(vendor_id, city_id, *, target_type=None):
     customer_ids = set()
-    for snap in col(CUSTOMER_ORDERS).where(filter=FieldFilter("vendor_id", "==", vendor_id)).stream():
-        cid = (snap.to_dict() or {}).get("customer_id")
-        if cid:
-            customer_ids.add(cid)
-    for snap in col(COLL_BOOKINGS).where(filter=FieldFilter("provider_id", "==", vendor_id)).stream():
-        cid = (snap.to_dict() or {}).get("requester_id")
-        if cid:
-            customer_ids.add(cid)
-    for snap in col(KHATA_LEDGERS).where(filter=FieldFilter("vendor_id", "==", vendor_id)).stream():
-        cid = (snap.to_dict() or {}).get("customer_id")
-        if cid:
-            customer_ids.add(cid)
-    for snap in col(USER_FAVORITES).where(filter=FieldFilter("vendor_id", "==", vendor_id)).stream():
-        cid = (snap.to_dict() or {}).get("user_id")
-        if cid:
-            customer_ids.add(cid)
-    if city_id and city_id != "default":
-        for snap in col(USERS).where(filter=FieldFilter("city_id", "==", city_id)).stream():
-            u = snap.to_dict() or {}
-            if u.get("role") == "customer":
-                customer_ids.add(snap.id)
+    if target_type == "platform" or vendor_id == "platform":
+        q = col(USERS).where(filter=FieldFilter("role", "==", "customer"))
+        if city_id and city_id not in {"default", "all"}:
+            q = q.where(filter=FieldFilter("city_id", "==", city_id))
+        for snap in q.stream():
+            customer_ids.add(snap.id)
+    else:
+        for snap in col(CUSTOMER_ORDERS).where(filter=FieldFilter("vendor_id", "==", vendor_id)).stream():
+            cid = (snap.to_dict() or {}).get("customer_id")
+            if cid:
+                customer_ids.add(cid)
+        for snap in col(COLL_BOOKINGS).where(filter=FieldFilter("provider_id", "==", vendor_id)).stream():
+            cid = (snap.to_dict() or {}).get("requester_id")
+            if cid:
+                customer_ids.add(cid)
+        for snap in col(KHATA_LEDGERS).where(filter=FieldFilter("vendor_id", "==", vendor_id)).stream():
+            cid = (snap.to_dict() or {}).get("customer_id")
+            if cid:
+                customer_ids.add(cid)
+        for snap in col(USER_FAVORITES).where(filter=FieldFilter("vendor_id", "==", vendor_id)).stream():
+            cid = (snap.to_dict() or {}).get("user_id")
+            if cid:
+                customer_ids.add(cid)
+        if city_id and city_id not in {"default", "all"}:
+            for snap in col(USERS).where(filter=FieldFilter("city_id", "==", city_id)).stream():
+                u = snap.to_dict() or {}
+                if u.get("role") == "customer":
+                    customer_ids.add(snap.id)
 
     eligible = []
     for cid in sorted(customer_ids):
@@ -1080,7 +1224,7 @@ def _notify_customers_for_promotion(promotion_id, data, revision):
 
     events = []
     pending_writes = []
-    for cid in _eligible_customer_ids_for_promotion(vendor_id, city_id):
+    for cid in _eligible_customer_ids_for_promotion(vendor_id, city_id, target_type=data.get("target_type")):
         notif_id = f"cust_promo_{promotion_id}_{revision}_{cid}"
         notif_ref = doc(NOTIFICATIONS, notif_id)
         if notif_ref.get().exists:
@@ -1299,6 +1443,129 @@ def admin_disable_campaign(promotion_id):
     return jsonify(to_dict(ref.get()))
 
 
+@promotions_bp.post("/admin/campaigns")
+@require_role("admin", "super_admin")
+def admin_create_campaign():
+    account = _account("admin", "super_admin")
+    payload = _payload(CAMPAIGN_CONTENT_FIELDS)
+    if not payload.get("target_type"):
+        payload["target_type"] = "platform"
+    content = _content(payload, "platform", account)
+    _ensure_unique_promo_code("platform", content.get("promo_code"))
+    ref = col(PROMOTIONS).document()
+    audit_ref = col(AUDIT_LOGS).document()
+    ts = now_iso()
+    is_draft = bool(content.get("is_draft"))
+    status_val = "draft" if is_draft else "approved"
+
+    @firestore.transactional
+    def tx(transaction):
+        doc_payload = {
+            **content,
+            "vendor_id": "platform",
+            "owner_role": "admin",
+            "created_by_admin": g.user_id,
+            "status": status_val,
+            "is_paused": False,
+            "disabled_by_admin": False,
+            "revision": 1,
+            "approved_revision": None if is_draft else 1,
+            "price_paise": 0,
+            "used_count": 0,
+            "total_used_count": 0,
+            "moderation_reason": None,
+            "moderated_at": None if is_draft else ts,
+            "moderated_by": None if is_draft else g.user_id,
+            "analytics": {
+                "impressions": 0,
+                "clicks": 0,
+                "code_copies": 0,
+                "applications": 0,
+                "redemptions": 0,
+                "total_discount_paise": 0,
+                "revenue_impact_paise": 0,
+            },
+            "created_at": ts,
+            "updated_at": ts,
+        }
+        transaction.set(ref, doc_payload)
+        transaction.set(
+            audit_ref,
+            build_audit_record(
+                g.user_id,
+                account.get("email") or "",
+                "admin_campaign_created",
+                ref.id,
+                "promotion",
+                actor_role=account.get("role") or "admin",
+                actor_name=account.get("full_name") or account.get("email") or g.user_id,
+                target_name=content["title"],
+                summary=f"Admin created {'draft ' if is_draft else ''}campaign '{content['title']}'",
+                after={"status": status_val, "target_type": content["target_type"], "funding_source": content.get("funding_source")},
+            ),
+        )
+        return doc_payload
+
+    created = tx(db().transaction())
+    if not is_draft:
+        _notify_customers_for_promotion(ref.id, {**created, "_explicit_campaign_ad_notify": True}, 1)
+    return jsonify(to_dict(ref.get())), 201
+
+
+@promotions_bp.put("/admin/campaigns/<promotion_id>")
+@require_role("admin", "super_admin")
+def admin_update_campaign(promotion_id):
+    account = _account("admin", "super_admin")
+    payload = _payload(CAMPAIGN_CONTENT_FIELDS)
+    if not payload:
+        raise PromotionError("At least one campaign field is required")
+    ref = _reference(promotion_id)
+    audit_ref = col(AUDIT_LOGS).document()
+
+    @firestore.transactional
+    def tx(transaction):
+        snap = ref.get(transaction=transaction)
+        if not snap.exists:
+            raise PromotionError("Campaign not found", 404)
+        data = snap.to_dict() or {}
+        if data.get("owner_role") != "admin" and data.get("vendor_id") != "platform":
+            raise PromotionError("Only platform campaigns can be edited via admin campaign editor", 403)
+        merged = {key: data.get(key) for key in CAMPAIGN_CONTENT_FIELDS}
+        merged.update(payload)
+        content = _content(merged, "platform", account)
+        _ensure_unique_promo_code("platform", content.get("promo_code"), exclude_id=promotion_id)
+        is_draft = bool(content.get("is_draft"))
+        new_rev = int(data.get("revision") or 0) + 1
+        status_val = "draft" if is_draft else "approved"
+        ts = now_iso()
+        transaction.update(ref, {
+            **content,
+            "status": status_val,
+            "revision": new_rev,
+            "approved_revision": None if is_draft else new_rev,
+            "moderated_at": None if is_draft else ts,
+            "moderated_by": None if is_draft else g.user_id,
+            "updated_at": ts,
+        })
+        transaction.set(
+            audit_ref,
+            build_audit_record(
+                g.user_id,
+                account.get("email") or "",
+                "admin_campaign_updated",
+                promotion_id,
+                "promotion",
+                actor_role=account.get("role") or "admin",
+                actor_name=account.get("full_name") or account.get("email") or g.user_id,
+                target_name=content["title"],
+                summary=f"Admin updated campaign '{content['title']}'",
+            ),
+        )
+
+    tx(db().transaction())
+    return jsonify(to_dict(ref.get()))
+
+
 @promotions_bp.post("/campaigns/<campaign_id>/track")
 def track_campaign_event(campaign_id):
     _id(campaign_id, "campaign_id")
@@ -1353,7 +1620,9 @@ def _build_campaign_analytics_payload(campaign_id, data):
     applications = int(analytics.get("applications") or 0)
     redemptions = int(analytics.get("redemptions") or data.get("total_used_count") or data.get("used_count") or 0)
     total_discount_paise = int(analytics.get("total_discount_paise") or 0)
-    ctr = round((clicks / impressions) * 100, 2) if impressions > 0 else None
+    revenue_impact_paise = int(analytics.get("revenue_impact_paise") or 0)
+    ctr = round((clicks / impressions), 4) if impressions > 0 else 0.0
+    ctr_percent = round((clicks / impressions) * 100, 2) if impressions > 0 else None
     conversion_rate = round((redemptions / clicks) * 100, 2) if clicks > 0 else None
     return {
         "campaign_id": campaign_id,
@@ -1362,11 +1631,14 @@ def _build_campaign_analytics_payload(campaign_id, data):
         "ends_at": data.get("ends_at"),
         "impressions": impressions,
         "clicks": clicks,
-        "ctr_percent": ctr,
+        "ctr": ctr,
+        "ctr_percent": ctr_percent,
         "code_copies": code_copies,
         "applications": applications,
         "redemptions": redemptions,
+        "total_discount": round(total_discount_paise / 100, 2),
         "total_discount_granted": round(total_discount_paise / 100, 2),
+        "revenue_impact": round(revenue_impact_paise / 100, 2),
         "conversion_rate_percent": conversion_rate,
     }
 
@@ -1397,12 +1669,24 @@ def admin_campaigns_analytics():
     scheduled = 0
     paused = 0
     expired = 0
+    disabled = 0
     total_redemptions = 0
+    total_impressions = 0
+    total_clicks = 0
+    total_discount_granted = 0.0
+    total_revenue_impact = 0.0
     campaigns = []
     for d in all_docs:
-        total_redemptions += int(d.get("total_used_count") or d.get("used_count") or 0)
-        if d.get("status") == "approved":
-            if d.get("is_paused") or d.get("disabled_by_admin"):
+        payload = _build_campaign_analytics_payload(d["uid"], d)
+        total_redemptions += payload["redemptions"]
+        total_impressions += payload["impressions"]
+        total_clicks += payload["clicks"]
+        total_discount_granted += payload["total_discount"]
+        total_revenue_impact += payload["revenue_impact"]
+        if d.get("disabled_by_admin"):
+            disabled += 1
+        elif d.get("status") == "approved":
+            if d.get("is_paused"):
                 paused += 1
             else:
                 try:
@@ -1416,17 +1700,26 @@ def admin_campaigns_analytics():
                         active += 1
                 except PromotionError:
                     pass
-        campaigns.append(_build_campaign_analytics_payload(d["uid"], d))
+        campaigns.append(payload)
+    overview = {
+        "total_campaigns": len(all_docs),
+        "pending_approval": pending,
+        "pending_campaigns": pending,
+        "active_campaigns": active,
+        "scheduled_campaigns": scheduled,
+        "paused_campaigns": paused,
+        "expired_campaigns": expired,
+        "rejected_campaigns": rejected,
+        "disabled_campaigns": disabled,
+        "impressions": total_impressions,
+        "clicks": total_clicks,
+        "redemptions": total_redemptions,
+        "total_redemptions": total_redemptions,
+        "total_discount": round(total_discount_granted, 2),
+        "revenue_impact": round(total_revenue_impact, 2),
+    }
     return jsonify({
-        "overview": {
-            "total_campaigns": len(all_docs),
-            "pending_approval": pending,
-            "active_campaigns": active,
-            "scheduled_campaigns": scheduled,
-            "paused_campaigns": paused,
-            "expired_campaigns": expired,
-            "rejected_campaigns": rejected,
-            "total_redemptions": total_redemptions,
-        },
+        **overview,
+        "overview": overview,
         "campaigns": campaigns,
     })
