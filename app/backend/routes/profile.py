@@ -13,9 +13,13 @@ from db import SHOP_ITEMS, USERS, col, doc, now_iso, safe_delete_fields, to_dict
 
 profile_bp = Blueprint("profile", __name__)
 
-_PROFILE_FIELDS = {"full_name", "username", "phone", "city_id", "city_name",
-                   "latitude", "longitude", "shop_name", "shop_address",
-                   "address", "avatar_url", "photo_base64", "language"}
+_PROFILE_FIELDS = {
+    "full_name", "username", "phone", "alternate_phone",
+    "city_id", "city_name", "city", "locality", "landmark", "pincode",
+    "latitude", "longitude", "shop_name", "shop_address",
+    "address", "avatar_url", "photo_base64", "language",
+    "notifications_enabled", "maintenance_notifications_enabled",
+}
 
 
 @profile_bp.get("/profile")
@@ -34,6 +38,20 @@ def update_profile():
     if not isinstance(payload, dict) or set(payload) - _PROFILE_FIELDS:
         return jsonify({"detail": "Only editable profile fields are allowed"}), 422
     cleaned = dict(payload)
+    for bool_field in ("notifications_enabled", "maintenance_notifications_enabled"):
+        if bool_field in cleaned and not isinstance(cleaned[bool_field], bool):
+            return jsonify({"detail": f"{bool_field} must be a boolean"}), 422
+    for str_field, max_len in (
+        ("alternate_phone", 40),
+        ("city", 120),
+        ("locality", 160),
+        ("landmark", 200),
+        ("pincode", 20),
+    ):
+        if str_field in cleaned and cleaned[str_field] is not None:
+            if not isinstance(cleaned[str_field], str) or len(cleaned[str_field].strip()) > max_len:
+                return jsonify({"detail": f"{str_field} must be a string up to {max_len} characters"}), 422
+            cleaned[str_field] = cleaned[str_field].strip()
     cleaned["updated_at"] = now_iso()
     doc(USERS, g.user_id).set(cleaned, merge=True)
     item_updates = {}

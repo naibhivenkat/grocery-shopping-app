@@ -8,7 +8,7 @@ from unittest.mock import patch
 import auth_utils
 import db as storage
 import main
-from routes import admin, auth, promotions, shop_applications
+from routes import admin, auth, profile, promotions, shop_applications
 from services import maintenance_service
 try:
     from test_core_routes import CoreStore
@@ -50,6 +50,17 @@ class MaintenanceAndAuditTests(unittest.TestCase):
                 "role": "vendor",
                 "is_suspended": False,
             },
+            (storage.USERS, "service-1"): {
+                "email": "service1@localshop.test",
+                "full_name": "Service One",
+                "role": "service",
+                "is_suspended": False,
+            },
+            (storage.USERS, "cust-deleted"): {
+                "email": "deleted@localshop.test",
+                "role": "customer",
+                "is_deleted": True,
+            },
         }
         self.app = main.create_app()
         self.app.config["TESTING"] = True
@@ -84,12 +95,13 @@ class MaintenanceAndAuditTests(unittest.TestCase):
             patch.object(Query, "limit", lambda query, n: query, create=True),
             patch.object(CoreStore, "batch", lambda store: store.transaction(), create=True),
         ]
-        for module in (admin, auth, promotions, shop_applications):
+        for module in (admin, auth, profile, promotions, shop_applications):
             patches += [
                 patch.object(module, "col", self.store.col),
                 patch.object(module, "doc", self.store.doc),
-                patch.object(module, "db", lambda: self.store),
             ]
+            if hasattr(module, "db"):
+                patches.append(patch.object(module, "db", lambda: self.store))
             if hasattr(module, "firestore"):
                 patches.append(patch.object(module.firestore, "transactional", self.store.transactional))
         patches.append(patch.object(maintenance_service.firestore, "transactional", self.store.transactional))
@@ -205,6 +217,20 @@ class MaintenanceAndAuditTests(unittest.TestCase):
         self.assertEqual(cust_login_after.status_code, 200)
 
     def test_scheduled_maintenance_transitions_and_advance_notification_deduplication(self):
+        # Verify UTC -> Asia/Kolkata conversion (17:30 UTC == 11:00 PM IST, 18:30 UTC == 12:00 AM IST next day)
+        utc_start = datetime(2026, 12, 10, 17, 30, tzinfo=timezone.utc)
+        utc_end = datetime(2026, 12, 10, 18, 30, tzinfo=timezone.utc)
+        self.assertEqual(
+            maintenance_service.format_local_window(utc_start, utc_end, "Asia/Kolkata"),
+            "10 Dec 2026, 11:00 PM IST to 11 Dec 2026, 12:00 AM IST",
+        )
+        same_day_start = datetime(2026, 12, 10, 16, 30, tzinfo=timezone.utc)
+        same_day_end = datetime(2026, 12, 10, 17, 30, tzinfo=timezone.utc)
+        self.assertEqual(
+            maintenance_service.format_local_window(same_day_start, same_day_end, "Asia/Kolkata"),
+            "10 Dec 2026 from 10:00 PM to 11:00 PM IST",
+        )
+
         now = datetime.now(timezone.utc)
         start = now + timedelta(minutes=30)
         end = now + timedelta(minutes=90)
@@ -217,47 +243,55 @@ class MaintenanceAndAuditTests(unittest.TestCase):
                 "message": "Scheduled upgrade window.",
                 "starts_at": start.isoformat(),
                 "ends_at": end.isoformat(),
-                "audience": "all_customers",
+                "audience": "all_users",
+                "timezone": "Asia/Kolkata",
             },
             headers={"Authorization": "Bearer admin-1"},
         )
         self.assertEqual(sched.status_code, 200)
         self.assertEqual(sched.json["status"], "scheduled")
         self.assertFalse(sched.json["is_active"])
+        event_id = sched.json["event_id"]
 
-        # Advance notification sent manually once; duplicate without force=True blocked (409)
-        adv = self.client.post(
-            "/admin/maintenance/notify-advance",
-            json={"audience": "all_customers"},
-            headers={"Authorization": "Bearer admin-1"},
-        )
-        self.assertEqual(adv.status_code, 200)
-        self.assertEqual(adv.json["sent_count"], 1)
+        # Event A: Advance notification was created AUTOMATICALLY for customer, vendor, and service (not muted/deleted)
+        self.assertTrue(sched.json["notification_status"]["advance"]["sent"])
+        self.assertIn((storage.NOTIFICATIONS, f"maint_scheduled_{event_id}_cust-1"), self.store.data)
+        self.assertIn((storage.NOTIFICATIONS, f"maint_scheduled_{event_id}_vendor-1"), self.store.data)
+        self.assertIn((storage.NOTIFICATIONS, f"maint_scheduled_{event_id}_service-1"), self.store.data)
+        self.assertNotIn((storage.NOTIFICATIONS, f"maint_scheduled_{event_id}_cust-muted"), self.store.data)
+        self.assertNotIn((storage.NOTIFICATIONS, f"maint_scheduled_{event_id}_cust-deleted"), self.store.data)
+        self.assertEqual(self.store.data[(storage.NOTIFICATIONS, f"maint_scheduled_{event_id}_vendor-1")]["workspace_type"], "vendor")
+        self.assertIn("IST", self.store.data[(storage.NOTIFICATIONS, f"maint_scheduled_{event_id}_cust-1")]["body"])
 
+        # Duplicate manual trigger without force=True blocked (409)
         adv_dup = self.client.post(
             "/admin/maintenance/notify-advance",
-            json={"audience": "all_customers"},
+            json={"audience": "all_users"},
             headers={"Authorization": "Bearer admin-1"},
         )
         self.assertEqual(adv_dup.status_code, 409)
 
-        # Simulate server clock advancing into maintenance window -> auto start transition
+        # Simulate server clock advancing into maintenance window -> auto Event B (start)
         state_active = maintenance_service.sync_maintenance_transitions(now=start + timedelta(minutes=1))
         self.assertEqual(state_active["status"], "active")
         self.assertTrue(state_active["is_active"])
-        event_id = state_active["event_id"]
         self.assertIn((storage.NOTIFICATIONS, f"maint_start_{event_id}_cust-1"), self.store.data)
+        self.assertIn((storage.NOTIFICATIONS, f"maint_start_{event_id}_vendor-1"), self.store.data)
+        self.assertIn((storage.NOTIFICATIONS, f"maint_start_{event_id}_service-1"), self.store.data)
 
         # Calling sync again does NOT duplicate notifications
         maintenance_service.sync_maintenance_transitions(now=start + timedelta(minutes=5))
         start_notifs = [k for k in self.store.data if k[0] == storage.NOTIFICATIONS and k[1].startswith(f"maint_start_{event_id}_")]
-        self.assertEqual(len(start_notifs), 1)
+        self.assertEqual(len(start_notifs), 3)
 
-        # Simulate server clock advancing past end -> auto end transition
+        # Simulate server clock advancing past end -> auto Event C (end) with deep link
         state_done = maintenance_service.sync_maintenance_transitions(now=end + timedelta(minutes=1))
         self.assertEqual(state_done["status"], "completed")
         self.assertFalse(state_done["is_active"])
-        self.assertIn((storage.NOTIFICATIONS, f"maint_end_{event_id}_cust-1"), self.store.data)
+        end_notif = self.store.data[(storage.NOTIFICATIONS, f"maint_end_{event_id}_cust-1")]
+        self.assertEqual(end_notif["deep_link"], "/")
+        self.assertIn((storage.NOTIFICATIONS, f"maint_end_{event_id}_vendor-1"), self.store.data)
+        self.assertIn((storage.NOTIFICATIONS, f"maint_end_{event_id}_service-1"), self.store.data)
 
     def test_audit_logs_cover_promotion_moderation_maintenance_and_legacy_normalization(self):
         now = datetime.now(timezone.utc)
@@ -305,3 +339,29 @@ class MaintenanceAndAuditTests(unittest.TestCase):
         self.assertEqual(legacy["target_type"], "shop_application")
         self.assertEqual(legacy["target_id"], "app-99")
         self.assertEqual(legacy["actor_role"], "Not recorded")
+
+    def test_customer_extended_profile_fields_persist_and_reload(self):
+        put_res = self.client.put(
+            "/profile",
+            json={
+                "full_name": "Customer One Updated",
+                "alternate_phone": "+919876543210",
+                "city": "Bengaluru",
+                "locality": "Indiranagar",
+                "landmark": "Near Metro",
+                "pincode": "560038",
+                "language": "hi",
+                "notifications_enabled": True,
+                "maintenance_notifications_enabled": False,
+            },
+            headers={"Authorization": "Bearer cust-1"},
+        )
+        self.assertEqual(put_res.status_code, 200)
+        get_res = self.client.get("/profile", headers={"Authorization": "Bearer cust-1"})
+        self.assertEqual(get_res.status_code, 200)
+        self.assertEqual(get_res.json["alternate_phone"], "+919876543210")
+        self.assertEqual(get_res.json["city"], "Bengaluru")
+        self.assertEqual(get_res.json["locality"], "Indiranagar")
+        self.assertEqual(get_res.json["landmark"], "Near Metro")
+        self.assertEqual(get_res.json["pincode"], "560038")
+        self.assertEqual(get_res.json["maintenance_notifications_enabled"], False)

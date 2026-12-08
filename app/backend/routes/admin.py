@@ -9,9 +9,11 @@ from auth_utils import (
 from services.maintenance_service import (
     ALLOWED_AUDIENCES,
     DEFAULT_MESSAGE,
+    DEFAULT_TIMEZONE,
     DEFAULT_TITLE,
     dispatch_maintenance_notifications,
     evaluate_maintenance_state,
+    format_local_window,
     new_event_id,
     parse_utc,
     public_maintenance_payload,
@@ -1042,9 +1044,10 @@ def update_maintenance_status():
         if "instructions" in data and data["instructions"] is not None
         else existing.get("instructions")
     ) or None
-    audience = (data.get("audience") or existing.get("audience") or "all_customers").strip()
+    audience = (data.get("audience") or existing.get("audience") or "all_users").strip()
     if audience not in ALLOWED_AUDIENCES:
         raise KhataError("Unsupported maintenance notification audience")
+    tz_name = (data.get("timezone") or existing.get("timezone") or DEFAULT_TIMEZONE).strip() or DEFAULT_TIMEZONE
 
     starts_at = existing.get("starts_at")
     ends_at = existing.get("ends_at")
@@ -1074,13 +1077,22 @@ def update_maintenance_status():
     if mode_val and end_dt is not None and end_dt <= utc_now():
         raise KhataError("Expected end time must be in the future when enabling maintenance")
 
-    # Determine event_id: create a new event_id when starting/scheduling a new window,
-    # or keep the current event_id while updating message/extending an active/scheduled window.
+    # Determine event_id: create a new event_id when starting/scheduling a new window
+    # or materially changing a future scheduled window; preserve event_id while extending active maintenance.
     event_id = existing.get("event_id")
     turning_on = (mode_val and not before_state["is_active"]) or (
         start_dt is not None and end_dt is not None and before_state["status"] in {"disabled", "completed"}
     )
-    if turning_on or not event_id:
+    schedule_changed = (
+        not before_state["is_active"]
+        and start_dt is not None
+        and end_dt is not None
+        and (
+            before_state.get("starts_at") != starts_at
+            or before_state.get("ends_at") != ends_at
+        )
+    )
+    if turning_on or schedule_changed or not event_id:
         event_id = new_event_id()
 
     if has_mode and mode_val is False and "starts_at" not in data and "ends_at" not in data:
@@ -1102,6 +1114,7 @@ def update_maintenance_status():
         "instructions": instructions,
         "starts_at": starts_at,
         "ends_at": ends_at,
+        "timezone": tz_name,
         "audience": audience,
         "event_id": event_id,
         "updated_at": timestamp,
@@ -1168,7 +1181,7 @@ def send_maintenance_advance_notification():
     if state["status"] not in {"scheduled", "active"} and not (state.get("starts_at") and state.get("ends_at")):
         raise KhataError("Configure or schedule maintenance before sending an advance notification", 422)
 
-    audience = (data.get("audience") or state.get("audience") or "all_customers").strip()
+    audience = (data.get("audience") or state.get("audience") or "all_users").strip()
     if audience not in ALLOWED_AUDIENCES:
         raise KhataError("Unsupported maintenance notification audience")
 
@@ -1177,23 +1190,28 @@ def send_maintenance_advance_notification():
     if raw.get("advance_notification_event_id") == event_id and not force:
         raise KhataError("Advance notification has already been sent for this maintenance schedule", 409)
 
+    tz_name = state.get("timezone") or DEFAULT_TIMEZONE
     title = (data.get("title") or "").strip() or f"Upcoming Maintenance: {state['title']}"
     body = (data.get("message") or "").strip()
     if not body:
-        start_str = state.get("starts_at") or "scheduled time"
-        end_str = state.get("ends_at") or "completion"
+        window_label = format_local_window(
+            parse_utc(state.get("starts_at")),
+            parse_utc(state.get("ends_at")),
+            tz_name,
+        )
         body = (
-            f"Scheduled maintenance: LocalShop will be temporarily unavailable from "
-            f"{start_str} to {end_str}. Please complete pending activities beforehand."
+            f"Scheduled maintenance: LocalShop will be temporarily unavailable on "
+            f"{window_label}. Please complete pending activities beforehand."
         )
 
-    count, failed = dispatch_maintenance_notifications(
-        kind="advance",
+    notif_kind = "scheduled_resend" if force else "scheduled"
+    stats = dispatch_maintenance_notifications(
+        kind=notif_kind,
         event_id=event_id,
         title=title,
         body=body,
         audience=audience,
-        extra={"deep_link": "/maintenance", "maintenance_status": state["status"]},
+        extra={"deep_link": "/maintenance", "maintenance_status": state["status"], "is_resend": force},
         lookup=doc,
         col_lookup=col,
     )
@@ -1204,8 +1222,10 @@ def send_maintenance_advance_notification():
             "advance_notification_sent_at": sent_at,
             "advance_notification_event_id": event_id,
             "advance_notification_audience": audience,
-            "advance_notification_count": count,
-            "advance_notification_failed": failed,
+            "advance_notification_count": stats["created"],
+            "advance_notification_fcm_attempted": stats["fcm_attempted"],
+            "advance_notification_fcm_sent": stats["fcm_sent"],
+            "advance_notification_failed": stats["failed"],
         },
         merge=True,
     )
@@ -1222,14 +1242,16 @@ def send_maintenance_advance_notification():
         actor_role=actor.get("role") or "admin",
         actor_name=actor.get("full_name") or actor_email,
         target_name=title,
-        summary=f"Sent advance maintenance notification to {count} user(s) ({audience})",
-        metadata={"audience": audience, "sent_count": count, "failed_count": failed, "event_id": event_id},
+        summary=f"Created {stats['created']} advance maintenance notifications ({audience}); FCM sent: {stats['fcm_sent']}/{stats['fcm_attempted']}",
+        metadata={"audience": audience, **stats, "event_id": event_id, "is_resend": force},
     )
     updated = sync_maintenance_transitions(lookup=doc, col_lookup=col, db_lookup=db)
     return jsonify({
         "success": True,
-        "sent_count": count,
-        "failed_count": failed,
+        "sent_count": stats["created"],
+        "fcm_attempted": stats["fcm_attempted"],
+        "fcm_sent": stats["fcm_sent"],
+        "failed_count": stats["failed"],
         "audience": audience,
         "sent_at": sent_at,
         "maintenance": updated,

@@ -68,16 +68,17 @@ def notification_data(user_id, kind, title, body, reference_id, *, workspace_typ
 
 def deliver_push(event, *, lookup=None):
     """Read tokens from localshop/v1/users, rather than the old root users path."""
+    result = {"attempted": 0, "sent": 0, "failed": 0, "responses": []}
     if not event:
-        return
+        return result
     try:
         snapshot = (lookup or storage.doc)(storage.USERS, event["user_id"]).get()
         user = snapshot.to_dict() or {}
         if not snapshot.exists or user.get("is_suspended"):
-            return
+            return result
         tokens = user.get("fcm_tokens") or []
         if not isinstance(tokens, list):
-            return
+            return result
         for token in dict.fromkeys(item for item in tokens if isinstance(item, str) and item):
             try:
                 # The same installation can switch accounts while offline, so
@@ -93,12 +94,18 @@ def deliver_push(event, *, lookup=None):
                     fcm_data["order_id"] = str(event["order_id"])
                     if event.get("workspace_type") is not None:
                         fcm_data["workspace_type"] = str(event["workspace_type"])
-                messaging.send(messaging.Message(token=token,
+                result["attempted"] += 1
+                msg_id = messaging.send(messaging.Message(token=token,
                     notification=messaging.Notification(title=event["title"], body=event["body"]),
                     data=fcm_data,
                     android=messaging.AndroidConfig(priority="high")))
+                result["sent"] += 1
+                if msg_id:
+                    result["responses"].append(str(msg_id))
             except Exception:
                 # Do not log token values or let push failures affect the business action.
+                result["failed"] += 1
                 logger.warning("Notification push delivery failed", exc_info=False)
     except Exception:
         logger.warning("Notification token lookup failed", exc_info=False)
+    return result

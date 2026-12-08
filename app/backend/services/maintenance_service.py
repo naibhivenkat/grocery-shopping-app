@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from firebase_admin import firestore
-from google.cloud.firestore_v1.base_query import FieldFilter
 
 import db as _db_module
 from db import APP_SETTINGS, NOTIFICATIONS, USERS, now_iso
@@ -14,11 +14,21 @@ from notification_delivery import deliver_push, notification_data
 
 DEFAULT_TITLE = "Scheduled Maintenance"
 DEFAULT_MESSAGE = "LocalShop is currently undergoing maintenance. We will be back shortly."
-ALLOWED_AUDIENCES = {"all_customers", "all_users"}
+DEFAULT_TIMEZONE = "Asia/Kolkata"
+ALLOWED_AUDIENCES = {"all_users", "all_customers"}
+ELIGIBLE_ROLES = {"customer", "vendor", "service"}
 
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def resolve_timezone(tz_name: str | None = None) -> ZoneInfo:
+    name = (tz_name or DEFAULT_TIMEZONE).strip() or DEFAULT_TIMEZONE
+    try:
+        return ZoneInfo(name)
+    except ZoneInfoNotFoundError:
+        return ZoneInfo(DEFAULT_TIMEZONE)
 
 
 def parse_utc(value) -> datetime | None:
@@ -33,10 +43,33 @@ def parse_utc(value) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
-def _format_schedule_label(dt: datetime | None) -> str:
+def format_local_time(dt: datetime | None, tz_name: str = DEFAULT_TIMEZONE) -> str:
     if dt is None:
         return "soon"
-    return dt.astimezone(timezone.utc).strftime("%d %b %Y, %I:%M %p UTC")
+    local_dt = dt.astimezone(resolve_timezone(tz_name))
+    return local_dt.strftime("%d %b %Y, %I:%M %p %Z")
+
+
+def format_local_window(
+    starts_at: datetime | None,
+    ends_at: datetime | None,
+    tz_name: str = DEFAULT_TIMEZONE,
+) -> str:
+    tz = resolve_timezone(tz_name)
+    if starts_at is None and ends_at is None:
+        return "the scheduled window"
+    if starts_at is not None and ends_at is not None:
+        s_local = starts_at.astimezone(tz)
+        e_local = ends_at.astimezone(tz)
+        if s_local.date() == e_local.date():
+            return (
+                f"{s_local.strftime('%d %b %Y')} from "
+                f"{s_local.strftime('%I:%M %p')} to {e_local.strftime('%I:%M %p %Z')}"
+            )
+        return f"{format_local_time(starts_at, tz_name)} to {format_local_time(ends_at, tz_name)}"
+    if starts_at is not None:
+        return format_local_time(starts_at, tz_name)
+    return f"until {format_local_time(ends_at, tz_name)}"
 
 
 def evaluate_maintenance_state(raw: dict | None, now: datetime | None = None) -> dict:
@@ -73,6 +106,7 @@ def evaluate_maintenance_state(raw: dict | None, now: datetime | None = None) ->
     reason = (data.get("reason") or "").strip() or None
     instructions = (data.get("instructions") or "").strip() or None
     event_id = (data.get("event_id") or "").strip() or None
+    tz_name = (data.get("timezone") or DEFAULT_TIMEZONE).strip() or DEFAULT_TIMEZONE
 
     return {
         "maintenance_mode": is_active,
@@ -87,9 +121,10 @@ def evaluate_maintenance_state(raw: dict | None, now: datetime | None = None) ->
         "ends_at": ends_at.isoformat() if ends_at else None,
         "expected_end_at": ends_at.isoformat() if ends_at else None,
         "has_end_time": ends_at is not None,
+        "timezone": tz_name,
         "server_time": now.isoformat(),
         "event_id": event_id,
-        "audience": data.get("audience") or "all_customers",
+        "audience": data.get("audience") or "all_users",
         "updated_at": data.get("updated_at"),
         "updated_by": data.get("updated_by"),
         "updated_by_email": data.get("updated_by_email"),
@@ -100,6 +135,8 @@ def evaluate_maintenance_state(raw: dict | None, now: datetime | None = None) ->
                 "event_id": data.get("advance_notification_event_id"),
                 "audience": data.get("advance_notification_audience"),
                 "count": int(data.get("advance_notification_count") or 0),
+                "fcm_attempted": int(data.get("advance_notification_fcm_attempted") or 0),
+                "fcm_sent": int(data.get("advance_notification_fcm_sent") or 0),
                 "failed": int(data.get("advance_notification_failed") or 0),
             },
             "start": {
@@ -107,6 +144,8 @@ def evaluate_maintenance_state(raw: dict | None, now: datetime | None = None) ->
                 "sent_at": data.get("start_notification_sent_at"),
                 "event_id": data.get("start_notification_event_id"),
                 "count": int(data.get("start_notification_count") or 0),
+                "fcm_attempted": int(data.get("start_notification_fcm_attempted") or 0),
+                "fcm_sent": int(data.get("start_notification_fcm_sent") or 0),
                 "failed": int(data.get("start_notification_failed") or 0),
             },
             "end": {
@@ -114,6 +153,8 @@ def evaluate_maintenance_state(raw: dict | None, now: datetime | None = None) ->
                 "sent_at": data.get("end_notification_sent_at"),
                 "event_id": data.get("end_notification_event_id"),
                 "count": int(data.get("end_notification_count") or 0),
+                "fcm_attempted": int(data.get("end_notification_fcm_attempted") or 0),
+                "fcm_sent": int(data.get("end_notification_fcm_sent") or 0),
                 "failed": int(data.get("end_notification_failed") or 0),
             },
         },
@@ -133,6 +174,7 @@ def public_maintenance_payload(state: dict) -> dict:
         "ends_at": state.get("ends_at"),
         "expected_end_at": state.get("expected_end_at"),
         "has_end_time": bool(state.get("has_end_time")),
+        "timezone": state.get("timezone") or DEFAULT_TIMEZONE,
         "server_time": state.get("server_time") or now_iso(),
     }
     if state.get("is_active"):
@@ -142,16 +184,20 @@ def public_maintenance_payload(state: dict) -> dict:
 
 def _target_users(audience: str, *, col_lookup=None) -> list[tuple[str, dict]]:
     col_fn = col_lookup or _db_module.col
-    roles = {"customer"} if audience == "all_customers" else {"customer", "vendor", "service"}
-    targets = []
+    roles = {"customer"} if audience == "all_customers" else ELIGIBLE_ROLES
+    seen_ids: set[str] = set()
+    targets: list[tuple[str, dict]] = []
     for snap in col_fn(USERS).stream():
+        if snap.id in seen_ids:
+            continue
         user = snap.to_dict() or {}
-        if user.get("is_suspended"):
+        if user.get("is_suspended") or user.get("is_deleted") or user.get("deleted_at"):
             continue
         if user.get("role") not in roles:
             continue
         if user.get("notifications_enabled") is False or user.get("maintenance_notifications_enabled") is False:
             continue
+        seen_ids.add(snap.id)
         targets.append((snap.id, user))
     return targets
 
@@ -162,32 +208,54 @@ def dispatch_maintenance_notifications(
     event_id: str,
     title: str,
     body: str,
-    audience: str = "all_customers",
+    audience: str = "all_users",
     extra: dict | None = None,
     lookup=None,
     col_lookup=None,
-) -> tuple[int, int]:
-    """Idempotently persist inbox notifications and send FCM push for a maintenance event."""
+) -> dict:
+    """Idempotently persist inbox notifications and attempt FCM push for eligible users."""
     doc_fn = lookup or _db_module.doc
-    targets = _target_users(audience if audience in ALLOWED_AUDIENCES else "all_customers", col_lookup=col_lookup)
+    targets = _target_users(
+        audience if audience in ALLOWED_AUDIENCES else "all_users",
+        col_lookup=col_lookup,
+    )
     created_count = 0
+    fcm_attempted = 0
+    fcm_sent = 0
     failed_count = 0
-    for uid, _ in targets:
+    for uid, user in targets:
         notif_id = f"maint_{kind}_{event_id}_{uid}"
         ref = doc_fn(NOTIFICATIONS, notif_id)
         try:
             snap = ref.get()
             if snap.exists:
                 continue
-            event = notification_data(uid, f"maintenance_{kind}", title, body, event_id)
+            workspace = "vendor" if user.get("role") == "vendor" else "customer"
+            event = notification_data(
+                uid,
+                f"maintenance_{kind}",
+                title,
+                body,
+                event_id,
+                workspace_type=workspace,
+            )
             if extra:
                 event.update(extra)
             ref.set(event)
             created_count += 1
-            deliver_push(event, lookup=doc_fn)
+            push_res = deliver_push(event, lookup=doc_fn)
+            if isinstance(push_res, dict):
+                fcm_attempted += int(push_res.get("attempted") or 0)
+                fcm_sent += int(push_res.get("sent") or 0)
+                failed_count += int(push_res.get("failed") or 0)
         except Exception:
             failed_count += 1
-    return created_count, failed_count
+    return {
+        "created": created_count,
+        "fcm_attempted": fcm_attempted,
+        "fcm_sent": fcm_sent,
+        "failed": failed_count,
+    }
 
 
 def _claim_transition(
@@ -198,7 +266,7 @@ def _claim_transition(
     lookup=None,
     db_lookup=None,
 ) -> bool:
-    """Atomically claim a start or end transition once per event_id."""
+    """Atomically claim an advance, start, or end transition once per event_id."""
     doc_fn = lookup or _db_module.doc
     db_fn = db_lookup or _db_module.db
     ref = doc_fn(APP_SETTINGS, "config")
@@ -231,7 +299,7 @@ def sync_maintenance_transitions(
     col_lookup=None,
     db_lookup=None,
 ) -> dict:
-    """Read maintenance config, apply due start/end transitions once, and return authoritative state."""
+    """Read maintenance config, apply due scheduled/start/end transitions once, and return state."""
     now = now or utc_now()
     doc_fn = lookup or _db_module.doc
     ref = doc_fn(APP_SETTINGS, "config")
@@ -244,16 +312,49 @@ def sync_maintenance_transitions(
     if not event_id:
         return state
 
-    audience = state.get("audience") or "all_customers"
-    if state["status"] == "active" and raw.get("start_notification_event_id") != event_id:
+    audience = state.get("audience") or "all_users"
+    tz_name = state.get("timezone") or DEFAULT_TIMEZONE
+    start_dt = parse_utc(state.get("starts_at"))
+    end_dt = parse_utc(state.get("ends_at"))
+
+    if state["status"] == "scheduled" and raw.get("advance_notification_event_id") != event_id:
+        if _claim_transition("advance", event_id, lookup=doc_fn, db_lookup=db_lookup):
+            window_label = format_local_window(start_dt, end_dt, tz_name)
+            reason_note = f" ({state['reason']})" if state.get("reason") else ""
+            stats = dispatch_maintenance_notifications(
+                kind="scheduled",
+                event_id=event_id,
+                title=f"Upcoming Maintenance: {state['title']}",
+                body=(
+                    f"Scheduled maintenance{reason_note}: LocalShop will be temporarily unavailable on "
+                    f"{window_label}. Please complete pending activities beforehand."
+                ),
+                audience=audience,
+                extra={"deep_link": "/maintenance", "maintenance_status": "scheduled"},
+                lookup=doc_fn,
+                col_lookup=col_lookup,
+            )
+            ref.set(
+                {
+                    "advance_notification_audience": audience,
+                    "advance_notification_count": stats["created"],
+                    "advance_notification_fcm_attempted": stats["fcm_attempted"],
+                    "advance_notification_fcm_sent": stats["fcm_sent"],
+                    "advance_notification_failed": stats["failed"],
+                },
+                merge=True,
+            )
+            snap = ref.get()
+            state = evaluate_maintenance_state(snap.to_dict() or {}, now=now)
+
+    elif state["status"] == "active" and raw.get("start_notification_event_id") != event_id:
         if _claim_transition("start", event_id, set_maintenance_mode=True, lookup=doc_fn, db_lookup=db_lookup):
-            end_dt = parse_utc(state.get("ends_at"))
             end_note = (
-                f" Expected reopening: {_format_schedule_label(end_dt)}."
+                f" Expected reopening: {format_local_time(end_dt, tz_name)}."
                 if end_dt
                 else ""
             )
-            count, failed = dispatch_maintenance_notifications(
+            stats = dispatch_maintenance_notifications(
                 kind="start",
                 event_id=event_id,
                 title=f"Maintenance Started: {state['title']}",
@@ -264,7 +365,12 @@ def sync_maintenance_transitions(
                 col_lookup=col_lookup,
             )
             ref.set(
-                {"start_notification_count": count, "start_notification_failed": failed},
+                {
+                    "start_notification_count": stats["created"],
+                    "start_notification_fcm_attempted": stats["fcm_attempted"],
+                    "start_notification_fcm_sent": stats["fcm_sent"],
+                    "start_notification_failed": stats["failed"],
+                },
                 merge=True,
             )
             snap = ref.get()
@@ -276,18 +382,23 @@ def sync_maintenance_transitions(
         and raw.get("end_notification_event_id") != event_id
     ):
         if _claim_transition("end", event_id, set_maintenance_mode=False, lookup=doc_fn, db_lookup=db_lookup):
-            count, failed = dispatch_maintenance_notifications(
+            stats = dispatch_maintenance_notifications(
                 kind="end",
                 event_id=event_id,
                 title="LocalShop is back online",
-                body="LocalShop maintenance has completed. You can now continue shopping.",
+                body="LocalShop is back online. You can now continue shopping and using our services.",
                 audience=audience,
                 extra={"deep_link": "/", "maintenance_status": "completed"},
                 lookup=doc_fn,
                 col_lookup=col_lookup,
             )
             ref.set(
-                {"end_notification_count": count, "end_notification_failed": failed},
+                {
+                    "end_notification_count": stats["created"],
+                    "end_notification_fcm_attempted": stats["fcm_attempted"],
+                    "end_notification_fcm_sent": stats["fcm_sent"],
+                    "end_notification_failed": stats["failed"],
+                },
                 merge=True,
             )
             snap = ref.get()

@@ -157,8 +157,11 @@ def budget_plan():
         price_paise = int((Decimal(str(item["price"])) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
         if total_paise + price_paise > budget_paise:
             continue
-        suggested.append({"item_id": item["uid"], "item_name": item["name"], "shop_name": item["vendor_name"],
+        suggested.append({"item_id": item["uid"], "vendor_id": item["vendor_id"],
+            "item_name": item["name"], "shop_name": item["vendor_name"],
             "price": price_paise / 100, "category": item["category"],
+            "stock_quantity": item.get("stock_quantity"),
+            "is_available": item.get("is_available", True) is not False,
             **({**metadata(item), "quantity": metadata(item)["pricing_quantity"], "quantity_unit": metadata(item)["stock_unit"]} if explicit(item) else {})})
         total_paise += price_paise
         if len(suggested) >= 20:
