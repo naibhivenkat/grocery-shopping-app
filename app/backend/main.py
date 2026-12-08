@@ -235,31 +235,33 @@ def create_app() -> Flask:
     @app.before_request
     def enforce_maintenance():
         from flask import request
-        from auth_utils import resolve_request_actor
+        from auth_utils import _extract_token, resolve_request_actor
         from services.maintenance_service import public_maintenance_payload, sync_maintenance_transitions
 
-        if request.method == "OPTIONS":
+        if request.method == "OPTIONS" or request.url_rule is None:
             return None
         path = request.path or "/"
         if path in {"/", "/health", "/features", "/maintenance-status", "/auth/login", "/login", "/auth/google"}:
             return None
-        if path.startswith("/admin") or path.startswith("/promotions/admin") or path.startswith("/shop-applications/admin"):
+        if path.startswith("/debug/") or path.startswith("/admin") or path.startswith("/promotions/admin") or path.startswith("/shop-applications/admin"):
             return None
         if path.endswith(("/moderation", "/decision")) and (
             path.startswith("/promotions/") or path.startswith("/shop-applications/")
         ):
             return None
 
+        view_fn = app.view_functions.get(request.endpoint)
+        token = _extract_token()
+        if getattr(view_fn, "_requires_auth", False) and not token:
+            # Let @require_auth / @require_role reject unauthenticated requests
+            # with 401 without making external Firestore/Firebase calls.
+            return None
+
         _, actor_role = resolve_request_actor()
         if actor_role in {"admin", "super_admin"}:
             return None
 
-        try:
-            state = sync_maintenance_transitions()
-        except Exception:
-            if app.config.get("TESTING") or os.getenv("PYTEST_CURRENT_TEST"):
-                return None
-            raise
+        state = sync_maintenance_transitions()
         if state.get("is_active"):
             payload = public_maintenance_payload(state)
             payload["detail"] = payload["message"]

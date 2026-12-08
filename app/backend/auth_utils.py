@@ -311,6 +311,7 @@ def require_auth(fn):
         g.user_name = user_data.get("full_name") or user_data.get("username", "")
         return fn(*args, **kwargs)
 
+    wrapper._requires_auth = True
     return wrapper
 
 
@@ -325,6 +326,7 @@ def require_role(*roles: str):
                 return jsonify({"detail": "Insufficient permissions"}), 403
             return fn(*args, **kwargs)
 
+        wrapper._requires_auth = True
         return wrapper
 
     return decorator

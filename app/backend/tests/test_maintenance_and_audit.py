@@ -10,8 +10,12 @@ import db as storage
 import main
 from routes import admin, auth, promotions, shop_applications
 from services import maintenance_service
-from test_core_routes import CoreStore
-from test_khata import Query, Ref
+try:
+    from test_core_routes import CoreStore
+    from test_khata import Query, Ref
+except ModuleNotFoundError:
+    from tests.test_core_routes import CoreStore
+    from tests.test_khata import Query, Ref
 
 
 class MaintenanceAndAuditTests(unittest.TestCase):
@@ -155,9 +159,15 @@ class MaintenanceAndAuditTests(unittest.TestCase):
         self.assertEqual(cust_login.json["code"], "MAINTENANCE_MODE_ACTIVE")
 
         # Existing authenticated customer blocked on protected routes
-        cust_orders = self.client.get("/orders", headers={"Authorization": "Bearer cust-1"})
-        self.assertEqual(cust_orders.status_code, 503)
-        self.assertEqual(cust_orders.json["code"], "MAINTENANCE_MODE_ACTIVE")
+        for route in ("/orders", "/profile", "/notifications"):
+            res = self.client.get(route, headers={"Authorization": "Bearer cust-1"})
+            self.assertEqual(res.status_code, 503)
+            self.assertEqual(res.json["code"], "MAINTENANCE_MODE_ACTIVE")
+
+        # Unauthenticated protected route still returns 401 and unknown/method errors retain 404/405
+        self.assertEqual(self.client.get("/orders").status_code, 401)
+        self.assertEqual(self.client.get("/no-such-route").status_code, 404)
+        self.assertEqual(self.client.delete("/health").status_code, 405)
 
         # Admin login & admin APIs remain accessible
         adm_login = self.client.post("/auth/login", json={"email": "admin@localshop.test", "password": "adminpass123"})

@@ -59,8 +59,23 @@ class AppContractTests(unittest.TestCase):
                 self.assertEqual(response.status_code,422)
 
     def test_route_errors_keep_http_status(self):
-        self.assertEqual(self.client.get('/no-such-route').status_code,404)
-        self.assertEqual(self.client.delete('/health').status_code,405)
+        with patch('db.db', side_effect=AssertionError('Unexpected database access')):
+            self.assertEqual(self.client.get('/no-such-route').status_code,404)
+            self.assertEqual(self.client.delete('/health').status_code,405)
+
+    def test_unauthenticated_protected_routes_never_reach_database(self):
+        with patch('db.db', side_effect=AssertionError('Unexpected database access')):
+            for method, route in (('POST', '/razorpayApi/verify'), ('GET', '/profile'),
+                                  ('GET', '/inventory'), ('GET', '/chat/rooms'),
+                                  ('GET', '/notifications'), ('GET', '/provider/profile'),
+                                  ('GET', '/bookings')):
+                with self.subTest(route=route):
+                    self.assertEqual(self.client.open(route, method=method, json={}).status_code, 401)
+
+    def test_invalid_bearer_token_returns_401_without_500(self):
+        with patch('services.maintenance_service.sync_maintenance_transitions', return_value={'is_active': False}):
+            res = self.client.get('/profile', headers={'Authorization': 'Bearer invalid.jwt.token'})
+            self.assertEqual(res.status_code, 401)
 
 
 if __name__ == '__main__':
