@@ -2,7 +2,21 @@ from auth_utils import (
     require_role,
     verify_password,
     hash_password,
-    log_admin_action, AUDIT_LOGS
+    log_admin_action,
+    normalize_audit_log,
+    AUDIT_LOGS,
+)
+from services.maintenance_service import (
+    ALLOWED_AUDIENCES,
+    DEFAULT_MESSAGE,
+    DEFAULT_TITLE,
+    dispatch_maintenance_notifications,
+    evaluate_maintenance_state,
+    new_event_id,
+    parse_utc,
+    public_maintenance_payload,
+    sync_maintenance_transitions,
+    utc_now,
 )
 from db import (
     CUSTOMER_ORDERS,
@@ -950,90 +964,275 @@ def refund_order(order_id):
 @admin_bp.get("/admin/audit-logs")
 @require_role("admin", "super_admin")
 def audit_logs():
-    try:
-        print("AUDIT LOG ROUTE HIT")
+    search = (request.args.get("search") or "").strip().lower()
+    event_type = (request.args.get("event_type") or "").strip().lower()
+    actor = (request.args.get("actor") or "").strip().lower()
+    from_date = (request.args.get("from_date") or "").strip()
+    to_date = (request.args.get("to_date") or "").strip()
 
-        logs = [
-            to_dict(d)
-            for d in col(AUDIT_LOGS).stream()
-        ]
+    logs = [normalize_audit_log(to_dict(d)) for d in col(AUDIT_LOGS).stream()]
+    filtered = []
+    for entry in logs:
+        if event_type:
+            t_type = str(entry.get("target_type") or "").lower()
+            action = str(entry.get("action") or "").lower()
+            if event_type not in t_type and event_type not in action:
+                continue
+        if actor:
+            actor_blob = f"{entry.get('actor_id', '')} {entry.get('actor_email', '')} {entry.get('actor_name', '')}".lower()
+            if actor not in actor_blob:
+                continue
+        created_at = str(entry.get("created_at") or "")
+        if from_date and created_at and created_at < from_date:
+            continue
+        if to_date and created_at and created_at[:10] > to_date[:10]:
+            continue
+        if search:
+            haystack = (
+                f"{entry.get('action', '')} {entry.get('action_label', '')} "
+                f"{entry.get('actor_name', '')} {entry.get('actor_email', '')} "
+                f"{entry.get('target_type', '')} {entry.get('target_id', '')} "
+                f"{entry.get('target_name', '')} {entry.get('summary', '')} {entry.get('reason', '')}"
+            ).lower()
+            if search not in haystack:
+                continue
+        filtered.append(entry)
 
-        print(f"FOUND {len(logs)} LOGS")
-
-        logs.sort(
-            key=lambda x: x.get("created_at", ""),
-            reverse=True,
-        )
-
-        return jsonify(logs)
-
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-
-        return jsonify({
-            "error": str(e),
-            "type": type(e).__name__,
-        }), 500
+    filtered.sort(key=lambda x: x.get("created_at", ""), reverse=True)
+    return jsonify(filtered)
 
 
 @admin_bp.get("/maintenance-status")
 def maintenance_status():
-    settings_doc = doc(
-        APP_SETTINGS,
-        "config",
-    ).get()
-
-    if not settings_doc.exists:
-        return jsonify({
-            "maintenance_mode": False,
-        })
-
-    data = settings_doc.to_dict() or {}
-
-    return jsonify({
-        "maintenance_mode":
-            data.get(
-                "maintenance_mode",
-                False,
-            ),
-    })
+    state = sync_maintenance_transitions(lookup=doc, col_lookup=col, db_lookup=db)
+    return jsonify(public_maintenance_payload(state))
 
 
 @admin_bp.post("/admin/maintenance")
 @require_role("admin", "super_admin")
 def update_maintenance_status():
     data = _payload()
-    maintenance = data.get("maintenance_mode")
-    if not isinstance(maintenance, bool):
+    ref = doc(APP_SETTINGS, "config")
+    existing_snap = ref.get()
+    existing = existing_snap.to_dict() or {}
+    before_state = evaluate_maintenance_state(existing)
+
+    has_mode = "maintenance_mode" in data
+    if has_mode and not isinstance(data.get("maintenance_mode"), bool):
         raise KhataError("maintenance_mode must be boolean")
-    doc(APP_SETTINGS, "config").set({"maintenance_mode": maintenance, "updated_at": now_iso()}, merge=True)
-    return jsonify({"success": True, "maintenance_mode": maintenance})
+
+    mode_val = data["maintenance_mode"] if has_mode else bool(existing.get("maintenance_mode") is True)
+    title = (
+        _text(data["title"], "title", 120)
+        if "title" in data and data["title"] is not None
+        else (existing.get("title") or DEFAULT_TITLE)
+    ) or DEFAULT_TITLE
+    message = (
+        _text(data["message"], "message", 1000)
+        if "message" in data and data["message"] is not None
+        else (existing.get("message") or DEFAULT_MESSAGE)
+    ) or DEFAULT_MESSAGE
+    reason = (
+        _text(data["reason"], "reason", 120)
+        if "reason" in data and data["reason"] is not None
+        else existing.get("reason")
+    ) or None
+    instructions = (
+        _text(data["instructions"], "instructions", 1000)
+        if "instructions" in data and data["instructions"] is not None
+        else existing.get("instructions")
+    ) or None
+    audience = (data.get("audience") or existing.get("audience") or "all_customers").strip()
+    if audience not in ALLOWED_AUDIENCES:
+        raise KhataError("Unsupported maintenance notification audience")
+
+    starts_at = existing.get("starts_at")
+    ends_at = existing.get("ends_at")
+    if "starts_at" in data:
+        if data["starts_at"] in (None, ""):
+            starts_at = None
+        else:
+            parsed_start = parse_utc(data["starts_at"])
+            if parsed_start is None:
+                raise KhataError("starts_at must be a valid timezone-aware ISO-8601 timestamp")
+            starts_at = parsed_start.isoformat()
+    if "ends_at" in data:
+        if data["ends_at"] in (None, ""):
+            ends_at = None
+        else:
+            parsed_end = parse_utc(data["ends_at"])
+            if parsed_end is None:
+                raise KhataError("ends_at must be a valid timezone-aware ISO-8601 timestamp")
+            ends_at = parsed_end.isoformat()
+
+    start_dt = parse_utc(starts_at)
+    end_dt = parse_utc(ends_at)
+    if start_dt is not None and end_dt is not None and end_dt <= start_dt:
+        raise KhataError("Expected end time must be later than start time")
+    if start_dt is not None and end_dt is None and not mode_val:
+        raise KhataError("Scheduled maintenance requires an expected end time later than start time")
+    if mode_val and end_dt is not None and end_dt <= utc_now():
+        raise KhataError("Expected end time must be in the future when enabling maintenance")
+
+    # Determine event_id: create a new event_id when starting/scheduling a new window,
+    # or keep the current event_id while updating message/extending an active/scheduled window.
+    event_id = existing.get("event_id")
+    turning_on = (mode_val and not before_state["is_active"]) or (
+        start_dt is not None and end_dt is not None and before_state["status"] in {"disabled", "completed"}
+    )
+    if turning_on or not event_id:
+        event_id = new_event_id()
+
+    if has_mode and mode_val is False and "starts_at" not in data and "ends_at" not in data:
+        # Explicit manual disable clears an active scheduled window so it doesn't stay active.
+        starts_at = None
+
+    actor_snap = doc(USERS, g.user_id).get()
+    actor = actor_snap.to_dict() or {}
+    actor_email = actor.get("email") or getattr(g, "user_email", "") or ""
+    actor_role = actor.get("role") or getattr(g, "user_role", "admin")
+    timestamp = now_iso()
+
+    patch = {
+        "maintenance_mode": mode_val,
+        "enabled": mode_val,
+        "title": title,
+        "message": message,
+        "reason": reason,
+        "instructions": instructions,
+        "starts_at": starts_at,
+        "ends_at": ends_at,
+        "audience": audience,
+        "event_id": event_id,
+        "updated_at": timestamp,
+        "updated_by": g.user_id,
+        "updated_by_email": actor_email,
+    }
+    ref.set(patch, merge=True)
+    after_state = sync_maintenance_transitions(lookup=doc, col_lookup=col, db_lookup=db)
+
+    if before_state["is_active"] and not after_state["is_active"]:
+        audit_action = "maintenance_disabled"
+    elif not before_state["is_active"] and after_state["is_active"]:
+        audit_action = "maintenance_enabled"
+    elif after_state["status"] == "scheduled" and before_state["status"] != "scheduled":
+        audit_action = "maintenance_scheduled"
+    elif before_state.get("ends_at") != after_state.get("ends_at") and after_state["is_active"]:
+        audit_action = "maintenance_extended"
+    else:
+        audit_action = "maintenance_updated"
+
+    log_admin_action(
+        g.user_id,
+        actor_email,
+        audit_action,
+        "config",
+        "maintenance",
+        actor_role=actor_role,
+        actor_name=actor.get("full_name") or actor_email,
+        target_name=after_state["title"],
+        summary=f"Maintenance status: {after_state['status']}",
+        before={
+            "status": before_state["status"],
+            "maintenance_mode": before_state["is_active"],
+            "starts_at": before_state.get("starts_at"),
+            "ends_at": before_state.get("ends_at"),
+            "title": before_state.get("title"),
+        },
+        after={
+            "status": after_state["status"],
+            "maintenance_mode": after_state["is_active"],
+            "starts_at": after_state.get("starts_at"),
+            "ends_at": after_state.get("ends_at"),
+            "title": after_state.get("title"),
+        },
+    )
+    return jsonify({"success": True, **after_state})
 
 
 @admin_bp.get("/admin/maintenance")
 @require_role("admin", "super_admin")
 def get_maintenance_status():
-    settings_doc = doc(
-        APP_SETTINGS,
+    state = sync_maintenance_transitions(lookup=doc, col_lookup=col, db_lookup=db)
+    return jsonify(state)
+
+
+@admin_bp.post("/admin/maintenance/notify-advance")
+@require_role("admin", "super_admin")
+def send_maintenance_advance_notification():
+    data = _payload()
+    ref = doc(APP_SETTINGS, "config")
+    snap = ref.get()
+    raw = snap.to_dict() or {}
+    state = evaluate_maintenance_state(raw)
+    if state["status"] not in {"scheduled", "active"} and not (state.get("starts_at") and state.get("ends_at")):
+        raise KhataError("Configure or schedule maintenance before sending an advance notification", 422)
+
+    audience = (data.get("audience") or state.get("audience") or "all_customers").strip()
+    if audience not in ALLOWED_AUDIENCES:
+        raise KhataError("Unsupported maintenance notification audience")
+
+    event_id = state.get("event_id") or new_event_id()
+    force = bool(data.get("force") is True)
+    if raw.get("advance_notification_event_id") == event_id and not force:
+        raise KhataError("Advance notification has already been sent for this maintenance schedule", 409)
+
+    title = (data.get("title") or "").strip() or f"Upcoming Maintenance: {state['title']}"
+    body = (data.get("message") or "").strip()
+    if not body:
+        start_str = state.get("starts_at") or "scheduled time"
+        end_str = state.get("ends_at") or "completion"
+        body = (
+            f"Scheduled maintenance: LocalShop will be temporarily unavailable from "
+            f"{start_str} to {end_str}. Please complete pending activities beforehand."
+        )
+
+    count, failed = dispatch_maintenance_notifications(
+        kind="advance",
+        event_id=event_id,
+        title=title,
+        body=body,
+        audience=audience,
+        extra={"deep_link": "/maintenance", "maintenance_status": state["status"]},
+        lookup=doc,
+        col_lookup=col,
+    )
+    sent_at = now_iso()
+    ref.set(
+        {
+            "event_id": event_id,
+            "advance_notification_sent_at": sent_at,
+            "advance_notification_event_id": event_id,
+            "advance_notification_audience": audience,
+            "advance_notification_count": count,
+            "advance_notification_failed": failed,
+        },
+        merge=True,
+    )
+
+    actor_snap = doc(USERS, g.user_id).get()
+    actor = actor_snap.to_dict() or {}
+    actor_email = actor.get("email") or ""
+    log_admin_action(
+        g.user_id,
+        actor_email,
+        "maintenance_advance_notification_sent",
         "config",
-    ).get()
-
-    if not settings_doc.exists:
-        return jsonify({
-            "maintenance_mode": False,
-        })
-
-    data = settings_doc.to_dict() or {}
-
+        "maintenance_notification",
+        actor_role=actor.get("role") or "admin",
+        actor_name=actor.get("full_name") or actor_email,
+        target_name=title,
+        summary=f"Sent advance maintenance notification to {count} user(s) ({audience})",
+        metadata={"audience": audience, "sent_count": count, "failed_count": failed, "event_id": event_id},
+    )
+    updated = sync_maintenance_transitions(lookup=doc, col_lookup=col, db_lookup=db)
     return jsonify({
-        "maintenance_mode":
-            data.get(
-                "maintenance_mode",
-                False,
-            ),
-        "updated_at":
-            data.get("updated_at"),
+        "success": True,
+        "sent_count": count,
+        "failed_count": failed,
+        "audience": audience,
+        "sent_at": sent_at,
+        "maintenance": updated,
     })
 
 

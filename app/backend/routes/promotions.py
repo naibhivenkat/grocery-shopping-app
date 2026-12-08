@@ -15,9 +15,9 @@ from firebase_admin import firestore
 from flask import Blueprint, g, jsonify, request
 from google.cloud.firestore_v1.base_query import FieldFilter
 
-from auth_utils import _extract_token, decode_token, require_role
+from auth_utils import _extract_token, build_audit_record, decode_token, require_role
 from firebase_admin import auth as firebase_auth
-from db import CUSTOMER_ORDERS, KHATA_LEDGERS, NOTIFICATIONS, SHOP_ITEMS, USER_FAVORITES, USERS, col, db, doc, now_iso, to_dict
+from db import AUDIT_LOGS, CUSTOMER_ORDERS, KHATA_LEDGERS, NOTIFICATIONS, SHOP_ITEMS, USER_FAVORITES, USERS, col, db, doc, now_iso, to_dict
 from notification_delivery import notification_data, deliver_push
 from routes.discounts import RULE_FIELDS, evaluate_promotion, resolve_usage_limits, rules
 from routes.khata import KhataError, _money_paise
@@ -768,6 +768,8 @@ def moderate_promotion(promotion_id):
         raise PromotionError("revision must be the positive integer reviewed by the administrator")
     reason = _text(payload.get("reason"), "reason", 500, required=decision == "rejected")
     ref = _reference(promotion_id)
+    audit_ref = col(AUDIT_LOGS).document()
+    actor_account = _account("admin", "super_admin")
 
     @firestore.transactional
     def moderate(transaction):
@@ -792,6 +794,23 @@ def moderate_promotion(promotion_id):
             "approved_revision": revision if decision == "approved" else None,
         })
         apply_capability()
+        transaction.set(
+            audit_ref,
+            build_audit_record(
+                g.user_id,
+                actor_account.get("email") or "",
+                f"promotion_{decision}",
+                promotion_id,
+                "promotion",
+                actor_role=actor_account.get("role") or "admin",
+                actor_name=actor_account.get("full_name") or actor_account.get("email") or g.user_id,
+                target_name=data.get("promo_code") or data.get("title") or promotion_id,
+                summary=f"Promotion {decision}: {data.get('title') or promotion_id}",
+                reason=reason or None,
+                before={"status": data.get("status"), "revision": revision},
+                after={"status": decision, "revision": revision},
+            ),
+        )
         event = notification_data(data['vendor_id'], 'promotion_review', 'Promotion ' + decision,
                                   reason or 'Your shop promotion is approved.', promotion_id)
         transaction.set(doc(NOTIFICATIONS, f'promotion_{promotion_id}_{revision}_{decision}'), event)

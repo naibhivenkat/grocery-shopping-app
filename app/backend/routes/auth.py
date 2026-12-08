@@ -351,6 +351,13 @@ def _send_otp_email(
 
 def _login_response(snapshot):
     data = snapshot.to_dict() or {}
+    if data.get("role") not in {"admin", "super_admin"}:
+        from services.maintenance_service import public_maintenance_payload, sync_maintenance_transitions
+        state = sync_maintenance_transitions(lookup=doc, col_lookup=col, db_lookup=db)
+        if state.get("is_active"):
+            payload = public_maintenance_payload(state)
+            payload["detail"] = payload["message"]
+            return jsonify(payload), 503
     user = safe_delete_fields(to_dict(snapshot), "password_hash")
     token = create_token(snapshot.id, data.get("role") or "customer")
     return jsonify({

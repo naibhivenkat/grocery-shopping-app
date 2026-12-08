@@ -4,7 +4,7 @@ import re
 from firebase_admin import firestore
 from flask import Blueprint, g, jsonify
 
-from auth_utils import require_auth, require_role
+from auth_utils import build_audit_record, require_auth, require_role
 from db import AUDIT_LOGS, CITIES, NOTIFICATIONS, USERS, col, db, doc, now_iso, to_dict
 from notification_delivery import deliver_push, notification_data
 from routes.khata import KhataError, _identifier, _khata_error, _payload, _text
@@ -317,7 +317,7 @@ def decide(application_id):
 
     @firestore.transactional
     def review(tx):
-        _account(tx, g.user_id, {'admin', 'super_admin'})
+        actor_account = _account(tx, g.user_id, {'admin', 'super_admin'})
         snap = ref.get(transaction=tx)
         if not snap.exists:
             raise KhataError('Application not found', 404)
@@ -367,9 +367,24 @@ def decide(application_id):
                     vendor_profile[opt_field] = application[opt_field]
             tx.set(user_ref, vendor_profile, merge=True)
         activate_subscription()
-        tx.set(audit_ref, {'action': 'shop_application_' + decision, 'actor_id': g.user_id,
-                          'application_id': ref.id, 'revision': revision, 'reason': reason or None,
-                          'created_at': timestamp})
+        tx.set(
+            audit_ref,
+            build_audit_record(
+                g.user_id,
+                actor_account.get('email') or '',
+                'shop_application_' + decision,
+                ref.id,
+                'shop_application',
+                actor_role=actor_account.get('role') or 'admin',
+                actor_name=actor_account.get('full_name') or actor_account.get('email') or g.user_id,
+                target_name=application.get('shop_name') or ref.id,
+                summary=f"Shop application {decision}: {application.get('shop_name') or ref.id}",
+                reason=reason or None,
+                before={'status': application.get('status'), 'revision': revision},
+                after={'status': decision, 'revision': revision},
+                metadata={'application_id': ref.id, 'revision': revision},
+            ),
+        )
         event = notification_data(applicant_id, 'shop_application_' + decision,
                                   'Shop application ' + decision,
                                   'Your shop application was ' + decision + '.', applicant_id)
