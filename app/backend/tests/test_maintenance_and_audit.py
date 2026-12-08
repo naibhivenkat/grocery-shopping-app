@@ -365,3 +365,159 @@ class MaintenanceAndAuditTests(unittest.TestCase):
         self.assertEqual(get_res.json["landmark"], "Near Metro")
         self.assertEqual(get_res.json["pincode"], "560038")
         self.assertEqual(get_res.json["maintenance_notifications_enabled"], False)
+
+    def test_extend_30m_repeated_idempotent_and_end_immediately_clears_window(self):
+        now = datetime.now(timezone.utc)
+        start = now - timedelta(minutes=5)
+        end = now + timedelta(minutes=30)
+
+        # 1. Start active maintenance
+        start_res = self.client.post(
+            "/admin/maintenance",
+            json={
+                "maintenance_mode": True,
+                "title": "Core Upgrade",
+                "message": "Upgrading DB",
+                "starts_at": start.isoformat(),
+                "ends_at": end.isoformat(),
+            },
+            headers={"Authorization": "Bearer admin-1"},
+        )
+        self.assertEqual(start_res.status_code, 200)
+        self.assertTrue(start_res.json["is_active"])
+        event_id = start_res.json["event_id"]
+        orig_start = start_res.json["starts_at"]
+
+        # 2. Extend +30m
+        ext1 = self.client.post(
+            "/admin/maintenance/extend",
+            json={"minutes": 30, "idempotency_key": "ext-1"},
+            headers={"Authorization": "Bearer admin-1"},
+        )
+        self.assertEqual(ext1.status_code, 200)
+        self.assertTrue(ext1.json["applied"])
+        self.assertEqual(ext1.json["event_id"], event_id)
+        self.assertEqual(ext1.json["starts_at"], orig_start)
+        end_after_1 = datetime.fromisoformat(ext1.json["ends_at"])
+        self.assertEqual(int((end_after_1 - end).total_seconds()), 1800)
+
+        # 3. Retry same idempotency_key -> no duplicate extension
+        ext1_retry = self.client.post(
+            "/admin/maintenance/extend",
+            json={"minutes": 30, "idempotency_key": "ext-1"},
+            headers={"Authorization": "Bearer admin-1"},
+        )
+        self.assertEqual(ext1_retry.status_code, 200)
+        self.assertFalse(ext1_retry.json["applied"])
+        self.assertEqual(ext1_retry.json["ends_at"], ext1.json["ends_at"])
+
+        # 4. Extend second time -> +60m total
+        ext2 = self.client.post(
+            "/admin/maintenance/extend",
+            json={"minutes": 30, "idempotency_key": "ext-2"},
+            headers={"Authorization": "Bearer admin-1"},
+        )
+        self.assertEqual(ext2.status_code, 200)
+        self.assertTrue(ext2.json["applied"])
+        end_after_2 = datetime.fromisoformat(ext2.json["ends_at"])
+        self.assertEqual(int((end_after_2 - end).total_seconds()), 3600)
+
+        # 5. End maintenance -> immediately inactive, clears window, cannot reactivate
+        end_res = self.client.post(
+            "/admin/maintenance/end",
+            json={},
+            headers={"Authorization": "Bearer admin-1"},
+        )
+        self.assertEqual(end_res.status_code, 200)
+        self.assertFalse(end_res.json["is_active"])
+        self.assertEqual(end_res.json["status"], "disabled")
+        self.assertIsNone(end_res.json["starts_at"])
+        self.assertIsNone(end_res.json["ends_at"])
+
+        # Customer public status immediately inactive
+        pub = self.client.get("/maintenance-status")
+        self.assertEqual(pub.status_code, 200)
+        self.assertFalse(pub.json["maintenance_mode"])
+        self.assertEqual(pub.json["status"], "disabled")
+
+        # Calling end again is idempotent and does not duplicate end notification
+        end_retry = self.client.post(
+            "/admin/maintenance/end",
+            json={},
+            headers={"Authorization": "Bearer admin-1"},
+        )
+        self.assertEqual(end_retry.status_code, 200)
+        self.assertFalse(end_retry.json["is_active"])
+
+        end_notifs = [
+            v for (col, _), v in self.store.data.items()
+            if col == storage.NOTIFICATIONS and v.get("type") == "maintenance_end"
+        ]
+        self.assertEqual(len(end_notifs), 3)  # cust-1, vendor-1, service-1 (1 each)
+
+        # Audit logs record before and after for extension & disable
+        logs = self.client.get("/admin/audit-logs", headers={"Authorization": "Bearer admin-1"}).json
+        actions = [l["action"] for l in logs]
+        self.assertIn("maintenance_extended", actions)
+        self.assertIn("maintenance_disabled", actions)
+        disabled_log = next(l for l in logs if l["action"] == "maintenance_disabled")
+        self.assertTrue(disabled_log["before"]["maintenance_mode"])
+        self.assertFalse(disabled_log["after"]["maintenance_mode"])
+
+    def test_scheduled_maintenance_cancelled_before_start_sends_no_end_notice(self):
+        now = datetime.now(timezone.utc)
+        sched = self.client.post(
+            "/admin/maintenance",
+            json={
+                "maintenance_mode": False,
+                "title": "Future Window",
+                "message": "Planned",
+                "starts_at": (now + timedelta(hours=2)).isoformat(),
+                "ends_at": (now + timedelta(hours=3)).isoformat(),
+            },
+            headers={"Authorization": "Bearer admin-1"},
+        )
+        self.assertEqual(sched.status_code, 200)
+        self.assertEqual(sched.json["status"], "scheduled")
+
+        cancelled = self.client.post(
+            "/admin/maintenance/end",
+            json={},
+            headers={"Authorization": "Bearer admin-1"},
+        )
+        self.assertEqual(cancelled.status_code, 200)
+        self.assertEqual(cancelled.json["status"], "disabled")
+        self.assertFalse(cancelled.json["is_active"])
+
+        end_notifs = [
+            v for (col, _), v in self.store.data.items()
+            if col == storage.NOTIFICATIONS and v.get("type") == "maintenance_end"
+        ]
+        self.assertEqual(len(end_notifs), 0)
+
+    def test_settings_disable_clears_active_scheduled_window(self):
+        now = datetime.now(timezone.utc)
+        self.client.post(
+            "/admin/maintenance",
+            json={
+                "maintenance_mode": True,
+                "title": "Active Window",
+                "message": "Down",
+                "starts_at": (now - timedelta(minutes=10)).isoformat(),
+                "ends_at": (now + timedelta(minutes=40)).isoformat(),
+            },
+            headers={"Authorization": "Bearer admin-1"},
+        )
+        # Simulate Settings toggling maintenance_mode=false OR Console sending stale ends_at with mode=false
+        off = self.client.post(
+            "/admin/maintenance",
+            json={
+                "maintenance_mode": False,
+                "starts_at": (now - timedelta(minutes=10)).isoformat(),
+                "ends_at": (now + timedelta(minutes=40)).isoformat(),
+            },
+            headers={"Authorization": "Bearer admin-1"},
+        )
+        self.assertEqual(off.status_code, 200)
+        self.assertFalse(off.json["is_active"])
+        self.assertEqual(off.json["status"], "disabled")

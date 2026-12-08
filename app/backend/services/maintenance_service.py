@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from firebase_admin import firestore
@@ -378,7 +378,11 @@ def sync_maintenance_transitions(
 
     elif (
         state["status"] in {"completed", "disabled"}
-        and (raw.get("start_notification_event_id") == event_id or raw.get("maintenance_mode") is True)
+        and (
+            raw.get("start_notification_event_id") == event_id
+            or raw.get("maintenance_mode") is True
+            or raw.get("end_pending_for_event_id") == event_id
+        )
         and raw.get("end_notification_event_id") != event_id
     ):
         if _claim_transition("end", event_id, set_maintenance_mode=False, lookup=doc_fn, db_lookup=db_lookup):
@@ -394,6 +398,7 @@ def sync_maintenance_transitions(
             )
             ref.set(
                 {
+                    "end_pending_for_event_id": None,
                     "end_notification_count": stats["created"],
                     "end_notification_fcm_attempted": stats["fcm_attempted"],
                     "end_notification_fcm_sent": stats["fcm_sent"],
@@ -405,6 +410,113 @@ def sync_maintenance_transitions(
             state = evaluate_maintenance_state(snap.to_dict() or {}, now=now)
 
     return state
+
+
+def extend_maintenance_window(
+    minutes: int = 30,
+    *,
+    idempotency_key: str | None = None,
+    actor_id: str = "",
+    actor_email: str = "",
+    now: datetime | None = None,
+    lookup=None,
+    col_lookup=None,
+    db_lookup=None,
+) -> tuple[dict, dict, bool]:
+    """Atomically extend active maintenance end time by `minutes` without resetting start or event_id."""
+    if minutes < 1 or minutes > 1440:
+        raise ValueError("Extension minutes must be between 1 and 1440")
+    now = now or utc_now()
+    doc_fn = lookup or _db_module.doc
+    db_fn = db_lookup or _db_module.db
+    ref = doc_fn(APP_SETTINGS, "config")
+    key = (idempotency_key or "").strip()
+
+    @firestore.transactional
+    def txn_extend(tx):
+        snap = ref.get(transaction=tx)
+        existing = snap.to_dict() or {} if snap.exists else {}
+        before = evaluate_maintenance_state(existing, now=now)
+        if not before["is_active"]:
+            raise RuntimeError("Maintenance is not currently active")
+        used_keys = list(existing.get("extend_keys") or [])
+        if key and key in used_keys:
+            return before, False
+        current_end = parse_utc(existing.get("ends_at"))
+        base_end = max(current_end, now) if current_end is not None else now
+        new_end = base_end + timedelta(minutes=minutes)
+        if key:
+            used_keys.append(key)
+            used_keys = used_keys[-20:]
+        patch = {
+            "maintenance_mode": True,
+            "enabled": True,
+            "ends_at": new_end.isoformat(),
+            "extend_keys": used_keys,
+            "updated_at": now.isoformat(),
+            "updated_by": actor_id,
+            "updated_by_email": actor_email,
+        }
+        tx.set(ref, patch, merge=True)
+        return before, True
+
+    before_state, applied = txn_extend(db_fn().transaction())
+    after_state = sync_maintenance_transitions(
+        now=now,
+        lookup=doc_fn,
+        col_lookup=col_lookup,
+        db_lookup=db_fn,
+    )
+    return before_state, after_state, applied
+
+
+def end_maintenance_window(
+    *,
+    actor_id: str = "",
+    actor_email: str = "",
+    now: datetime | None = None,
+    lookup=None,
+    col_lookup=None,
+    db_lookup=None,
+) -> tuple[dict, dict, bool]:
+    """Immediately and completely end active or scheduled maintenance."""
+    now = now or utc_now()
+    doc_fn = lookup or _db_module.doc
+    db_fn = db_lookup or _db_module.db
+    ref = doc_fn(APP_SETTINGS, "config")
+
+    @firestore.transactional
+    def txn_end(tx):
+        snap = ref.get(transaction=tx)
+        existing = snap.to_dict() or {} if snap.exists else {}
+        before = evaluate_maintenance_state(existing, now=now)
+        was_active_or_scheduled = before["is_active"] or before["status"] == "scheduled"
+        event_id = (existing.get("event_id") or "").strip() or new_event_id()
+        patch = {
+            "maintenance_mode": False,
+            "enabled": False,
+            "starts_at": None,
+            "ends_at": None,
+            "expected_end_at": None,
+            "extend_keys": [],
+            "event_id": event_id,
+            "updated_at": now.isoformat(),
+            "updated_by": actor_id,
+            "updated_by_email": actor_email,
+        }
+        if before["is_active"] and existing.get("end_notification_event_id") != event_id:
+            patch["end_pending_for_event_id"] = event_id
+        tx.set(ref, patch, merge=True)
+        return before, was_active_or_scheduled
+
+    before_state, changed = txn_end(db_fn().transaction())
+    after_state = sync_maintenance_transitions(
+        now=now,
+        lookup=doc_fn,
+        col_lookup=col_lookup,
+        db_lookup=db_fn,
+    )
+    return before_state, after_state, changed
 
 
 def new_event_id() -> str:

@@ -94,6 +94,8 @@ def _notify_customers_for_advertisement(ad_id, data):
     if data.get('is_active') is not True or data.get('deleted_at'):
         return []
     try:
+        if _date(data.get('starts_at'), 'starts_at') > now:
+            return []
         if _date(data.get('ends_at'), 'ends_at') <= now:
             return []
     except PromotionError:

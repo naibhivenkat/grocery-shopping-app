@@ -12,7 +12,9 @@ from services.maintenance_service import (
     DEFAULT_TIMEZONE,
     DEFAULT_TITLE,
     dispatch_maintenance_notifications,
+    end_maintenance_window,
     evaluate_maintenance_state,
+    extend_maintenance_window,
     format_local_window,
     new_event_id,
     parse_utc,
@@ -1095,9 +1097,14 @@ def update_maintenance_status():
     if turning_on or schedule_changed or not event_id:
         event_id = new_event_id()
 
-    if has_mode and mode_val is False and "starts_at" not in data and "ends_at" not in data:
-        # Explicit manual disable clears an active scheduled window so it doesn't stay active.
+    if has_mode and mode_val is False and (
+        before_state["is_active"]
+        or data.get("clear_schedule") is True
+        or ("starts_at" not in data and "ends_at" not in data)
+    ):
+        # Explicit manual disable clears any active/extended window so it cannot stay active.
         starts_at = None
+        ends_at = None
 
     actor_snap = doc(USERS, g.user_id).get()
     actor = actor_snap.to_dict() or {}
@@ -1168,6 +1175,108 @@ def update_maintenance_status():
 def get_maintenance_status():
     state = sync_maintenance_transitions(lookup=doc, col_lookup=col, db_lookup=db)
     return jsonify(state)
+
+
+@admin_bp.post("/admin/maintenance/extend")
+@require_role("admin", "super_admin")
+def extend_maintenance_status():
+    data = _payload()
+    minutes_raw = data.get("minutes", 30)
+    if isinstance(minutes_raw, bool) or not isinstance(minutes_raw, int):
+        raise KhataError("minutes must be an integer")
+    idempotency_key = (
+        data.get("idempotency_key")
+        or request.headers.get("Idempotency-Key")
+        or ""
+    ).strip() or None
+
+    actor_snap = doc(USERS, g.user_id).get()
+    actor = actor_snap.to_dict() or {}
+    actor_email = actor.get("email") or getattr(g, "user_email", "") or ""
+    actor_role = actor.get("role") or getattr(g, "user_role", "admin")
+
+    try:
+        before_state, after_state, applied = extend_maintenance_window(
+            minutes=minutes_raw,
+            idempotency_key=idempotency_key,
+            actor_id=g.user_id,
+            actor_email=actor_email,
+            lookup=doc,
+            col_lookup=col,
+            db_lookup=db,
+        )
+    except ValueError as exc:
+        raise KhataError(str(exc), 400) from exc
+    except RuntimeError as exc:
+        raise KhataError(str(exc), 409) from exc
+
+    if applied:
+        log_admin_action(
+            g.user_id,
+            actor_email,
+            "maintenance_extended",
+            "config",
+            "maintenance",
+            actor_role=actor_role,
+            actor_name=actor.get("full_name") or actor_email,
+            target_name=after_state["title"],
+            summary=f"Maintenance extended by {minutes_raw} minutes",
+            before={
+                "status": before_state["status"],
+                "maintenance_mode": before_state["is_active"],
+                "starts_at": before_state.get("starts_at"),
+                "ends_at": before_state.get("ends_at"),
+            },
+            after={
+                "status": after_state["status"],
+                "maintenance_mode": after_state["is_active"],
+                "starts_at": after_state.get("starts_at"),
+                "ends_at": after_state.get("ends_at"),
+            },
+        )
+    return jsonify({"success": True, "applied": applied, **after_state})
+
+
+@admin_bp.post("/admin/maintenance/end")
+@require_role("admin", "super_admin")
+def end_maintenance_status():
+    actor_snap = doc(USERS, g.user_id).get()
+    actor = actor_snap.to_dict() or {}
+    actor_email = actor.get("email") or getattr(g, "user_email", "") or ""
+    actor_role = actor.get("role") or getattr(g, "user_role", "admin")
+
+    before_state, after_state, changed = end_maintenance_window(
+        actor_id=g.user_id,
+        actor_email=actor_email,
+        lookup=doc,
+        col_lookup=col,
+        db_lookup=db,
+    )
+    if changed:
+        log_admin_action(
+            g.user_id,
+            actor_email,
+            "maintenance_disabled",
+            "config",
+            "maintenance",
+            actor_role=actor_role,
+            actor_name=actor.get("full_name") or actor_email,
+            target_name=after_state["title"],
+            summary="Maintenance ended immediately",
+            before={
+                "status": before_state["status"],
+                "maintenance_mode": before_state["is_active"],
+                "starts_at": before_state.get("starts_at"),
+                "ends_at": before_state.get("ends_at"),
+            },
+            after={
+                "status": after_state["status"],
+                "maintenance_mode": after_state["is_active"],
+                "starts_at": after_state.get("starts_at"),
+                "ends_at": after_state.get("ends_at"),
+            },
+        )
+    return jsonify({"success": True, **after_state})
 
 
 @admin_bp.post("/admin/maintenance/notify-advance")

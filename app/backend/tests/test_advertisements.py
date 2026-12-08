@@ -143,6 +143,28 @@ class AdvertisementsTests(unittest.TestCase):
             self.request('PUT', path, {'revision': 2, 'is_active': False})
         self.assertEqual(self.store.data, before)
 
+    def test_future_scheduled_ad_does_not_notify_prematurely_while_active_ad_notifies_customer(self):
+        now = datetime.now(timezone.utc)
+        future_res = self.request('POST', '/admin/advertisements', {
+            **self.content,
+            'starts_at': (now + timedelta(hours=2)).isoformat(),
+            'ends_at': (now + timedelta(hours=5)).isoformat(),
+        })
+        self.assertEqual(future_res.status_code, 201)
+        ad_notifs = [
+            v for (col_name, _), v in self.store.data.items()
+            if col_name == ads.NOTIFICATIONS and v.get('type') == 'advertisement'
+        ]
+        self.assertEqual(len(ad_notifs), 0)
+
+        active_res = self.create()
+        self.assertEqual(active_res.status_code, 201)
+        ad_notifs = [
+            v for (col_name, _), v in self.store.data.items()
+            if col_name == ads.NOTIFICATIONS and v.get('type') == 'advertisement'
+        ]
+        self.assertGreaterEqual(len(ad_notifs), 1)
+
 
 if __name__ == '__main__':
     unittest.main()
