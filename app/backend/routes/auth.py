@@ -776,6 +776,101 @@ def register():
     return jsonify({"success": True, "access_token": token, "token": token, "user": user}), 201
 
 
+@auth_bp.post("/auth/bootstrap-super-admin")
+def bootstrap_super_admin():
+    """One-time secret-gated bootstrap for the initial super_admin account."""
+    configured_secret = (os.getenv("ADMIN_BOOTSTRAP_SECRET") or "").strip()
+    if len(configured_secret) < 16:
+        return jsonify({"detail": "Not found"}), 404
+
+    provided_secret = (request.headers.get("X-Admin-Bootstrap-Secret") or "").strip()
+    if not provided_secret or not hmac.compare_digest(provided_secret, configured_secret):
+        return jsonify({"detail": "Unauthorized"}), 401
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        raise RegistrationError("JSON object required")
+
+    raw_username = payload.get("username")
+    if not isinstance(raw_username, str) or not raw_username.strip():
+        raise RegistrationError("username is required")
+    username = _registration_username(raw_username, "")
+
+    raw_email = payload.get("email")
+    email = _registration_email(raw_email) if raw_email not in (None, "") else _registration_email(f"{username}@alllocal.local")
+
+    password = payload.get("password")
+    if not isinstance(password, str) or not 8 <= len(password) <= 128:
+        raise RegistrationError("password must contain 8 to 128 characters")
+
+    full_name = _registration_text(payload.get("full_name"), "full_name", 200) or "Super Admin"
+    phone = _registration_text(payload.get("phone"), "phone", 40)
+
+    ref = col(USERS).document()
+    lock_ref = doc("auth_identifiers", "bootstrap_super_admin_lock")
+    reservations = [
+        ("email", email, _identifier_reservation("email", email)),
+        ("username", username, _identifier_reservation("username", username)),
+    ]
+
+    @firestore.transactional
+    def create_super_admin(tx):
+        lock_snap = lock_ref.get(transaction=tx)
+        active_supers = list(
+            tx.get(col(USERS).where(filter=FieldFilter("role", "==", "super_admin")))
+        )
+        if lock_snap.exists or any(
+            not (snap.to_dict() or {}).get("is_suspended") for snap in active_supers
+        ):
+            raise RegistrationError("Super admin already bootstrapped", 409)
+
+        reserved = [
+            (field, value, reservation, reservation.get(transaction=tx))
+            for field, value, reservation in reservations
+        ]
+        existing = [
+            (field, list(tx.get(col(USERS).where(filter=FieldFilter(field, "==", value)))))
+            for field, value, _ in reservations
+        ]
+        for field, matches in existing:
+            if matches:
+                raise RegistrationError(f"{field.title()} already registered", 409, field=field)
+        for field, value, _, snap in reserved:
+            if not snap.exists:
+                continue
+            owner_id = (snap.to_dict() or {}).get("user_id")
+            if isinstance(owner_id, str) and owner_id and "/" not in owner_id:
+                owner = doc(USERS, owner_id).get(transaction=tx)
+                if owner.exists and (owner.to_dict() or {}).get(field) == value:
+                    raise RegistrationError(f"{field.title()} already registered", 409, field=field)
+            else:
+                raise RegistrationError("Account identifier reservation needs reconciliation", 409)
+
+        timestamp = now_iso()
+        created = {
+            "email": email,
+            "username": username,
+            "password_hash": hash_password(password),
+            "full_name": full_name,
+            "role": "super_admin",
+            "phone": phone,
+            "is_suspended": False,
+            "created_at": timestamp,
+            "updated_at": timestamp,
+        }
+        tx.set(ref, created)
+        for field, value, reservation in reservations:
+            tx.set(
+                reservation,
+                {"kind": field, "value": value, "user_id": ref.id, "created_at": timestamp},
+            )
+        tx.set(lock_ref, {"user_id": ref.id, "created_at": timestamp})
+        return {**created, "uid": ref.id}
+
+    user = safe_delete_fields(create_super_admin(db().transaction()), "password_hash")
+    return jsonify({"success": True, "user": user}), 201
+
+
 @auth_bp.post("/auth/logout")
 @require_auth
 def logout():
