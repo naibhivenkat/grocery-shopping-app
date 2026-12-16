@@ -11,6 +11,17 @@ on:
       - "Dockerfile"
       - ".dockerignore"
       - ".github/workflows/backend-deploy.yml"
+  workflow_dispatch:
+    inputs:
+      cleanup_dry_run:
+        description: "Preview Artifact Registry cleanup candidates without deleting"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: backend-deploy-grocery-backend
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -155,81 +166,204 @@ jobs:
           echo "DEPLOYED_DIGEST=$DEPLOYED_DIGEST" >> $GITHUB_ENV
           echo "Deployed digest protected: $DEPLOYED_DIGEST"
 
-      - name: Cleanup docker images (tags + branch builds)
+      - name: Cleanup docker images (minimum-cost retention)
+        env:
+          REGION: ${{ env.REGION }}
+          PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          REPO: ${{ env.REPOSITORY }}
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+          SERVICE_NAME: ${{ env.SERVICE_NAME }}
+          CURRENT_SHA: ${{ github.sha }}
+          DEPLOYED_DIGEST: ${{ env.DEPLOYED_DIGEST }}
+          CLEANUP_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.cleanup_dry_run == true }}
         run: |
-            echo "🧹 Artifact cleanup started..."
-            
-            REGION="${{ env.REGION }}"
-            PROJECT="${{ secrets.GCP_PROJECT_ID }}"
-            REPO="${{ env.REPOSITORY }}"
-            IMAGE="${{ env.IMAGE_NAME }}"
-            
-            IMAGE_PATH="$REGION-docker.pkg.dev/$PROJECT/$REPO/$IMAGE"
-            
-            ########################################
-            # STEP 1 — CLEAN OLD VERSION TAGS
-            ########################################
-            
-            TAGS=$(gcloud artifacts docker tags list "$IMAGE_PATH" --format="value(tag)")
-            
-            echo "All tags:"
-            echo "$TAGS"
-            
-            NEWEST_V=$(echo "$TAGS" | grep '^v' | sort -Vr | head -n1)
-            
-            echo "✅ Keep latest + $NEWEST_V"
-            
-            for TAG in $TAGS; do
-            
-              if [[ "$TAG" == "latest" ]]; then
-                continue
-              fi
-            
-              if [[ "$TAG" == "$NEWEST_V" ]]; then
-                continue
-              fi
-            
-              echo "Deleting old tag: $TAG"
-            
-              gcloud artifacts docker images delete \
-                "$IMAGE_PATH:$TAG" \
-                --quiet \
-                --delete-tags
-            
-            done
-            
-            ########################################
-            # STEP 2 — DELETE UNTAGGED BRANCH DIGESTS
-            ########################################
-            
-            echo "Finding untagged branch images..."
-            
-            DEPLOYED_SHA=$(echo "$DEPLOYED_DIGEST" | awk -F@ '{print $2}')
-            
-            gcloud artifacts versions list \
-              --package="$IMAGE" \
-              --repository="$REPO" \
-              --location="$REGION" \
-              --format=json > versions.json
-            
-            for VERSION in $(jq -r '.[] | select(.tags==null or (.tags|length==0)) | .name' versions.json); do
-            
-              VERSION_SHA=$(echo "$VERSION" | awk -F: '{print $2}')
-            
-              # Skip the currently deployed image
-              if [[ "$VERSION_SHA" == "$DEPLOYED_SHA" ]]; then
-                echo "Skipping deployed digest: $VERSION_SHA"
-                continue
-              fi
-            
-              echo "Deleting untagged version: $VERSION_SHA"
-            
-              gcloud artifacts versions delete "$VERSION" \
-                --repository="$REPO" \
-                --location="$REGION" \
-                --quiet 2>/dev/null || true
-            
-            done
-            
-            echo "✅✅ Cleanup finished ✅✅"
-      # Retain revision images for rollback; cleanup is a separate operation.
+          set -euo pipefail
+
+          IMAGE_PATH="${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO}/${IMAGE_NAME}"
+
+          if ! gcloud run services describe "${SERVICE_NAME}" \
+              --region="${REGION}" --project="${PROJECT_ID}" --format=json > /tmp/cr_service.json; then
+            echo "::warning::Failed to query Cloud Run service; skipping cleanup safely."
+            exit 0
+          fi
+
+          if ! gcloud run revisions list \
+              --service="${SERVICE_NAME}" --region="${REGION}" --project="${PROJECT_ID}" --format=json > /tmp/cr_revisions.json; then
+            echo "::warning::Failed to list Cloud Run revisions; skipping cleanup safely."
+            exit 0
+          fi
+
+          if ! gcloud artifacts docker images list "${IMAGE_PATH}" \
+              --project="${PROJECT_ID}" --include-tags --format=json > /tmp/ar_images.json; then
+            echo "::warning::Failed to list Artifact Registry images; skipping cleanup safely."
+            exit 0
+          fi
+
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          image_path = f"{os.environ['REGION']}-docker.pkg.dev/{os.environ['PROJECT_ID']}/{os.environ['REPO']}/{os.environ['IMAGE_NAME']}"
+          project_id = os.environ["PROJECT_ID"]
+          current_sha = os.environ["CURRENT_SHA"].strip()
+          deployed_digest_raw = os.environ.get("DEPLOYED_DIGEST", "").strip()
+          dry_run = os.environ.get("CLEANUP_DRY_RUN", "false").lower() == "true"
+
+          def load_json(path):
+              with open(path, "r", encoding="utf-8") as fh:
+                  return json.load(fh)
+
+          try:
+              service = load_json("/tmp/cr_service.json")
+              revisions = load_json("/tmp/cr_revisions.json")
+              images = load_json("/tmp/ar_images.json")
+          except Exception as exc:
+              print(f"::warning::Invalid JSON metadata ({exc}); skipping cleanup safely.")
+              sys.exit(0)
+
+          if not isinstance(service, dict) or not isinstance(revisions, list) or not revisions or not isinstance(images, list) or not images:
+              print("::warning::Missing or empty Cloud Run/Artifact Registry metadata; skipping cleanup safely.")
+              sys.exit(0)
+
+          # Map Artifact Registry digests <-> tags (deduplicated by digest)
+          digest_to_tags = {}
+          tag_to_digest = {}
+          for item in images:
+              version = item.get("version") or ""
+              digest = version.split("/")[-1] if "/" in version else version
+              if not digest.startswith("sha256:"):
+                  continue
+              tags = sorted({t for t in (item.get("tags") or []) if isinstance(t, str) and t})
+              digest_to_tags[digest] = tags
+              for t in tags:
+                  tag_to_digest[t] = digest
+
+          def resolve_digest(image_ref, explicit_digest=""):
+              if explicit_digest and explicit_digest.startswith("sha256:"):
+                  return explicit_digest
+              if not image_ref:
+                  return None
+              if "@sha256:" in image_ref:
+                  return "sha256:" + image_ref.split("@sha256:", 1)[1]
+              if ":" in image_ref.rsplit("/", 1)[-1]:
+                  tag = image_ref.rsplit(":", 1)[1]
+                  return tag_to_digest.get(tag)
+              return None
+
+          # 1. Currently deploying image digest
+          deploying_digest = None
+          if "@" in deployed_digest_raw:
+              deploying_digest = deployed_digest_raw.split("@", 1)[1]
+          elif current_sha:
+              deploying_digest = tag_to_digest.get(current_sha)
+
+          # 2. Currently serving Cloud Run revision(s) from traffic + latestReadyRevisionName
+          svc_status = service.get("status") or {}
+          serving_rev_names = {
+              t.get("revisionName")
+              for t in (svc_status.get("traffic") or [])
+              if t.get("revisionName") and (t.get("percent") or 0) > 0
+          }
+          if svc_status.get("latestReadyRevisionName"):
+              serving_rev_names.add(svc_status["latestReadyRevisionName"])
+
+          def rev_ready(rev):
+              for cond in (rev.get("status") or {}).get("conditions") or []:
+                  if cond.get("type") == "Ready":
+                      return cond.get("status") == "True"
+              return True
+
+          def rev_digest(rev):
+              containers = (rev.get("spec") or {}).get("containers") or []
+              img = containers[0].get("image", "") if containers else ""
+              return resolve_digest(img, (rev.get("status") or {}).get("imageDigest") or "")
+
+          # Sort revisions newest-first by creationTimestamp
+          sorted_revs = sorted(
+              revisions,
+              key=lambda r: (r.get("metadata") or {}).get("creationTimestamp") or "",
+              reverse=True,
+          )
+
+          retained_digests = set()
+          if deploying_digest:
+              retained_digests.add(deploying_digest)
+
+          # Add currently serving Cloud Run template & serving revision digests
+          for c in (service.get("spec") or {}).get("template", {}).get("spec", {}).get("containers", []) or []:
+              d = resolve_digest(c.get("image", ""))
+              if d:
+                  retained_digests.add(d)
+
+          serving_digests = set()
+          for rev in sorted_revs:
+              rname = (rev.get("metadata") or {}).get("name")
+              if rname in serving_rev_names:
+                  d = rev_digest(rev)
+                  if d:
+                      serving_digests.add(d)
+                      retained_digests.add(d)
+
+          # 3. Retain exactly ONE previous successful deployment image for rollback
+          previous_digest = None
+          for rev in sorted_revs:
+              rname = (rev.get("metadata") or {}).get("name")
+              if rname in serving_rev_names or not rev_ready(rev):
+                  continue
+              d = rev_digest(rev)
+              if d and d not in retained_digests:
+                  previous_digest = d
+                  retained_digests.add(d)
+                  break
+
+          # 4. Retain `latest` only if it does not already point to a retained digest
+          latest_digest = tag_to_digest.get("latest")
+          if latest_digest and latest_digest not in retained_digests:
+              retained_digests.add(latest_digest)
+
+          if not retained_digests:
+              print("::warning::Retained digest set is empty; refusing to delete any images.")
+              sys.exit(0)
+
+          # Report older Cloud Run revisions whose images will no longer be available for rollback
+          for rev in sorted_revs:
+              rname = (rev.get("metadata") or {}).get("name") or "unknown"
+              d = rev_digest(rev)
+              if d and d not in retained_digests:
+                  print(
+                      f"::notice::Older Cloud Run revision {rname} ({d}) is outside retention; "
+                      f"rollback to {rname} will no longer be possible."
+                  )
+
+          candidates = [d for d in digest_to_tags if d not in retained_digests]
+          print(
+              f"Retention summary: total={len(digest_to_tags)} retained={len(retained_digests)} "
+              f"(serving={len(serving_digests)}, previous={1 if previous_digest else 0}, "
+              f"latest_shared={latest_digest in retained_digests if latest_digest else False}) "
+              f"delete_candidates={len(candidates)}"
+          )
+
+          failed = []
+          for digest in candidates:
+              target = f"{image_path}@{digest}"
+              tags = digest_to_tags[digest]
+              if dry_run:
+                  print(f"[DRY-RUN] Would delete {target} (tags={tags})")
+                  continue
+              print(f"Deleting unused image {target} (tags={tags})")
+              res = subprocess.run(
+                  [
+                      "gcloud", "artifacts", "docker", "images", "delete",
+                      target, "--project", project_id, "--quiet", "--delete-tags",
+                  ],
+                  check=False,
+              )
+              if res.returncode != 0:
+                  failed.append(target)
+
+          if failed:
+              print(f"::error::Failed to delete {len(failed)} Artifact Registry image(s): {failed}")
+              sys.exit(1)
+          PY
