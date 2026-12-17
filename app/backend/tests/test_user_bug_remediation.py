@@ -535,6 +535,44 @@ class UserBugRemediationBackendTests(unittest.TestCase):
         self.assertFalse(ok_used)
         self.assertEqual(d_used, 0)
 
+    def test_bug_b_chat_customer_20_per_order_and_vendor_50_per_day_and_quota_endpoint(self):
+        self._seed(storage.CHAT_ROOMS, "r_ord1", {
+            "customer_id": "cust1", "vendor_id": "vend1", "order_id": "ord_1",
+            "customer_unread_count": 0, "vendor_unread_count": 0,
+        })
+        self._seed(storage.CHAT_ROOMS, "r_ord2", {
+            "customer_id": "cust1", "vendor_id": "vend1", "order_id": "ord_2",
+            "customer_unread_count": 0, "vendor_unread_count": 0,
+        })
+        qc = self.client.get("/chat/rooms/r_ord1/quota", headers=self._headers("cust1", "customer"))
+        self.assertEqual(qc.status_code, 200)
+        self.assertEqual(qc.get_json()["limit"], 20)
+        self.assertEqual(qc.get_json()["remaining"], 20)
+
+        for i in range(20):
+            r = self.client.post("/chat/rooms/r_ord1/messages", json={"text": f"c-{i}"}, headers=self._headers("cust1", "customer"))
+            self.assertEqual(r.status_code, 201)
+            self.assertEqual(r.get_json()["quota"]["remaining"], 19 - i)
+
+        r21 = self.client.post("/chat/rooms/r_ord1/messages", json={"text": "over"}, headers=self._headers("cust1", "customer"))
+        self.assertEqual(r21.status_code, 429)
+
+        # Order 2 still has full 20-message customer allowance
+        r_other_order = self.client.post("/chat/rooms/r_ord2/messages", json={"text": "ok"}, headers=self._headers("cust1", "customer"))
+        self.assertEqual(r_other_order.status_code, 201)
+        self.assertEqual(r_other_order.get_json()["quota"]["remaining"], 19)
+
+        # Vendor allowance is 50/day across active order conversations
+        qv = self.client.get("/chat/rooms/r_ord1/quota", headers=self._headers("vend1", "vendor"))
+        self.assertEqual(qv.status_code, 200)
+        self.assertEqual(qv.get_json()["limit"], 50)
+        for i in range(50):
+            room = "r_ord1" if i % 2 == 0 else "r_ord2"
+            rv = self.client.post(f"/chat/rooms/{room}/messages", json={"text": f"v-{i}"}, headers=self._headers("vend1", "vendor"))
+            self.assertEqual(rv.status_code, 201)
+        rv51 = self.client.post("/chat/rooms/r_ord1/messages", json={"text": "v-over"}, headers=self._headers("vend1", "vendor"))
+        self.assertEqual(rv51.status_code, 429)
+
 
 if __name__ == "__main__":
     unittest.main()

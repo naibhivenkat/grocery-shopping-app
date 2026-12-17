@@ -63,7 +63,35 @@ _MESSAGE_FIELDS = {
     "attachment_size", "attachment_mime",
     "status", "delivered_at", "read_at", "created_at",
 }
-_ORDER_CHAT_DAILY_LIMIT = 20
+def _env_limit(name, default):
+    try:
+        return max(1, int(os.getenv(name, str(default))))
+    except ValueError:
+        return default
+
+
+_ORDER_CHAT_DAILY_LIMIT = _env_limit("CHAT_CUSTOMER_ORDER_DAILY_LIMIT", 20)
+_VENDOR_CHAT_DAILY_LIMIT = _env_limit("CHAT_VENDOR_DAILY_LIMIT", 50)
+_GENERAL_CHAT_DAILY_LIMIT = _env_limit("CHAT_GENERAL_DAILY_LIMIT", 3)
+
+
+def _quota_spec(room, user_id, day, room_id):
+    as_customer = user_id == room.get("customer_id")
+    room_order_id = room.get("order_id")
+    if as_customer:
+        if room_order_id:
+            key_parts = [user_id, day, room_order_id]
+            limit = _ORDER_CHAT_DAILY_LIMIT
+        else:
+            key_parts = [user_id, day]
+            limit = _GENERAL_CHAT_DAILY_LIMIT
+        role_label = "customer"
+    else:
+        key_parts = [user_id, day, "vendor"]
+        limit = _VENDOR_CHAT_DAILY_LIMIT
+        role_label = "vendor"
+    quota_key = hashlib.sha256(json.dumps(key_parts).encode()).hexdigest()
+    return as_customer, role_label, quota_key, limit
 
 
 def _room_identifier(value):
@@ -388,6 +416,26 @@ def download_chat_attachment(room_id, attachment_id):
     )
 
 
+@chat_bp.get("/chat/rooms/<room_id>/quota")
+@require_role("customer", "vendor", "service")
+def get_room_quota(room_id):
+    room_id = _room_identifier(room_id)
+    _, room_snap = _owned_room(room_id)
+    room = room_snap.to_dict() or {}
+    day = datetime.now(timezone.utc).astimezone(ZoneInfo("Asia/Kolkata")).date().isoformat()
+    _, role_label, quota_key, limit = _quota_spec(room, g.user_id, day, room_id)
+    quota_snap = doc("chat_daily_usage", quota_key).get()
+    used = int((quota_snap.to_dict() or {}).get("count", 0)) if quota_snap.exists else 0
+    return jsonify({
+        "role": role_label,
+        "limit": limit,
+        "used": max(0, used),
+        "remaining": max(0, limit - max(0, used)),
+        "day": day,
+        "order_id": room.get("order_id"),
+    })
+
+
 @chat_bp.post("/chat/rooms/<room_id>/messages")
 @require_role("customer", "vendor", "service")
 def send_message(room_id):
@@ -430,12 +478,7 @@ def send_message(room_id):
         room_ref, room_snap = _owned_room(room_id, tx)
         room = room_snap.to_dict() or {}
         room_order_id = room.get("order_id")
-        if room_order_id:
-            quota_key = hashlib.sha256(json.dumps([g.user_id, day, room_order_id]).encode()).hexdigest()
-            limit = _ORDER_CHAT_DAILY_LIMIT
-        else:
-            quota_key = hashlib.sha256(json.dumps([g.user_id, day]).encode()).hexdigest()
-            limit = 3
+        as_customer, role_label, quota_key, limit = _quota_spec(room, g.user_id, day, room_id)
         quota_ref = doc("chat_daily_usage", quota_key)
 
         previous = msg_ref.get(transaction=tx)
@@ -449,17 +492,15 @@ def send_message(room_id):
             ):
                 raise KhataError("Idempotency key belongs to a different message", 409)
             return _public(previous, _MESSAGE_FIELDS), 200, None
-        count = 0
-        as_customer = g.user_id == room["customer_id"]
-        if as_customer:
-            quota = quota_ref.get(transaction=tx)
-            count = (quota.to_dict() or {}).get("count", 0)
-            if type(count) is not int or count < 0:
-                raise KhataError("Message allowance needs reconciliation", 409)
-            if count >= limit:
-                raise KhataError(
-                    f"Customer message limit reached ({limit} messages per day)", 429
-                )
+        quota = quota_ref.get(transaction=tx)
+        count = (quota.to_dict() or {}).get("count", 0)
+        if type(count) is not int or count < 0:
+            raise KhataError("Message allowance needs reconciliation", 409)
+        if count >= limit:
+            who = "Customer" if as_customer else "Vendor"
+            raise KhataError(
+                f"{who} message limit reached ({limit} messages per day)", 429
+            )
         recipient = room["vendor_id"] if as_customer else room["customer_id"]
         recipient_ws = "vendor" if as_customer else "customer"
         recipient_unread_field = "vendor_unread_count" if as_customer else "customer_unread_count"
@@ -491,15 +532,22 @@ def send_message(room_id):
             recipient_unread_field: recipient_unread,
         })
         tx.set(notification_ref, event)
-        if as_customer:
-            tx.set(quota_ref, {
-                "user_id": g.user_id,
-                "day": day,
-                "order_id": room_order_id,
-                "count": count + 1,
-                "updated_at": timestamp,
-            })
-        return {key: value for key, value in {**data, "uid": msg_ref.id}.items() if key in _MESSAGE_FIELDS}, 201, event
+        tx.set(quota_ref, {
+            "user_id": g.user_id,
+            "role": role_label,
+            "day": day,
+            "order_id": room_order_id if as_customer else None,
+            "count": count + 1,
+            "updated_at": timestamp,
+        })
+        payload_out = {key: value for key, value in {**data, "uid": msg_ref.id}.items() if key in _MESSAGE_FIELDS}
+        payload_out["quota"] = {
+            "role": role_label,
+            "limit": limit,
+            "used": count + 1,
+            "remaining": max(0, limit - (count + 1)),
+        }
+        return payload_out, 201, event
     body, status, event = send(db().transaction())
     deliver_push(event, lookup=doc)
     return jsonify(body), status
