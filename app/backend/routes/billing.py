@@ -257,6 +257,13 @@ def invoice_html(invoice):
             promo_suffix = f" ({pct})"
     elif promo_type == 'fixed':
         promo_suffix = ' (fixed)'
+    elif promo_type == 'bundle_quantity_price':
+        bq = invoice.get('bundle_quantity')
+        bp = invoice.get('bundle_price')
+        if bq is not None and bp is not None:
+            promo_suffix = f" ({int(bq)} for {money(bp)})"
+        else:
+            promo_suffix = ' (bundle deal)'
     if float(invoice.get('product_promotion_discount') or 0) > 0:
         summary_rows.append((f'Product promotion discount{promo_suffix}', -float(invoice['product_promotion_discount']), ''))
     if float(invoice.get('shop_promotion_discount') or 0) > 0:

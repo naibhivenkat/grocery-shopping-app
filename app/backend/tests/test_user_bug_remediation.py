@@ -329,6 +329,212 @@ class UserBugRemediationBackendTests(unittest.TestCase):
             )
             self.assertEqual(res_cat.status_code, 403)
 
+    def test_bug_b_bulk_deliver_and_deduped_batch_notifications(self):
+        self._seed(storage.CUSTOMER_ORDERS, "b1", {
+            "customer_id": "cust1", "vendor_id": "vend1", "item_id": "idly1",
+            "batch_id": "batch_99", "quantity": 1, "total_price": 40.0,
+            "status": "packed", "lifecycle": {"version": 2, "stage": "ready", "revision": 3},
+            "payment_method": "cash", "payment_status": "pending",
+        })
+        self._seed(storage.CUSTOMER_ORDERS, "b2", {
+            "customer_id": "cust1", "vendor_id": "vend1", "item_id": "dosa1",
+            "batch_id": "batch_99", "quantity": 1, "total_price": 60.0,
+            "status": "packed", "lifecycle": {"version": 2, "stage": "ready", "revision": 3},
+            "payment_method": "cash", "payment_status": "pending",
+        })
+        res = self.client.post(
+            "/vendors/orders/bulk-lifecycle-actions",
+            json={"order_ids": ["b1", "b2"], "action": "deliver", "request_id": "deliver-batch-99"},
+            headers=self._headers("vend1", "vendor"),
+        )
+        self.assertEqual(res.status_code, 200)
+        body = res.get_json()
+        self.assertEqual(body["count"], 2)
+        self.assertEqual({u["status"] for u in body["updated"]}, {"delivered"})
+        b1_doc = storage.doc(storage.CUSTOMER_ORDERS, "b1").get().to_dict()
+        self.assertEqual(b1_doc["payment_status"], "paid")
+        notifs = [
+            s.to_dict() for s in storage.col(storage.NOTIFICATIONS).stream()
+            if (s.to_dict() or {}).get("user_id") == "cust1"
+        ]
+        self.assertEqual(len(notifs), 1)
+
+    def test_bug_c_chat_private_document_upload_download_and_auth(self):
+        self._seed(storage.CHAT_ROOMS, "room_1", {
+            "customer_id": "cust1", "vendor_id": "vend1", "order_id": "ord_1",
+            "customer_unread_count": 0, "vendor_unread_count": 0,
+        })
+        self._seed(storage.USERS, "other1", {"role": "customer", "name": "Other"})
+        pdf_bytes = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n"
+        uploaded_blobs = {}
+
+        class _MockBlob:
+            def __init__(self, path):
+                self.path = path
+                self.metadata = {}
+                self.cache_control = ""
+
+            def upload_from_string(self, data, **_kwargs):
+                uploaded_blobs[self.path] = data
+
+            def download_as_bytes(self, **_kwargs):
+                return uploaded_blobs[self.path]
+
+        with patch.dict(os.environ, {"FIREBASE_STORAGE_BUCKET": "test-bucket"}), \
+             patch("routes.chat.storage.bucket") as mock_bucket:
+            mock_bucket.return_value.blob.side_effect = _MockBlob
+
+            # Spoofed PDF rejected
+            bad = self.client.post(
+                "/chat/rooms/room_1/attachments",
+                data={"file": (io.BytesIO(b"MZ_NOT_A_PDF"), "evil.pdf", "application/pdf")},
+                content_type="multipart/form-data",
+                headers=self._headers("cust1", "customer"),
+            )
+            self.assertEqual(bad.status_code, 415)
+
+            # Valid PDF upload by customer
+            up = self.client.post(
+                "/chat/rooms/room_1/attachments",
+                data={"file": (io.BytesIO(pdf_bytes), "invoice.pdf", "application/pdf")},
+                content_type="multipart/form-data",
+                headers=self._headers("cust1", "customer"),
+            )
+            self.assertEqual(up.status_code, 201)
+            att = up.get_json()
+            self.assertEqual(att["attachment_type"], "file")
+            self.assertEqual(att["attachment_mime"], "application/pdf")
+            self.assertEqual(att["attachment_size"], len(pdf_bytes))
+
+            # Send message referencing private attachment URL
+            msg = self.client.post(
+                "/chat/rooms/room_1/messages",
+                json={
+                    "text": "Please check invoice",
+                    "attachment_url": att["attachment_url"],
+                    "attachment_type": att["attachment_type"],
+                    "attachment_name": att["attachment_name"],
+                    "attachment_mime": att["attachment_mime"],
+                    "attachment_size": att["attachment_size"],
+                },
+                headers=self._headers("cust1", "customer"),
+            )
+            self.assertEqual(msg.status_code, 201)
+            self.assertEqual(msg.get_json()["attachment_url"], att["attachment_url"])
+
+            # Vendor participant can download
+            dl_v = self.client.get(att["attachment_url"], headers=self._headers("vend1", "vendor"))
+            self.assertEqual(dl_v.status_code, 200)
+            self.assertEqual(dl_v.data, pdf_bytes)
+            self.assertEqual(dl_v.headers.get("X-Content-Type-Options"), "nosniff")
+
+            # Non-participant blocked with 403
+            dl_o = self.client.get(att["attachment_url"], headers=self._headers("other1", "customer"))
+            self.assertEqual(dl_o.status_code, 403)
+
+    def test_bug_e_ad_rotation_priority_caps_and_vendor_moderation(self):
+        from datetime import datetime, timedelta, timezone
+        now = datetime.now(timezone.utc)
+        starts = (now - timedelta(hours=1)).isoformat()
+        ends = (now + timedelta(days=2)).isoformat()
+
+        r1 = self.client.post("/admin/advertisements", json={
+            "title": "Admin A", "body": "First", "image_url": "https://example.com/a.jpg",
+            "starts_at": starts, "ends_at": ends, "is_active": True, "priority": 100,
+            "target_audience": "customer", "hourly_cap": 1, "daily_cap": 3,
+        }, headers=self._headers("admin1", "admin"))
+        self.assertEqual(r1.status_code, 201)
+        ad_a = r1.get_json()["uid"]
+
+        r2 = self.client.post("/admin/advertisements", json={
+            "title": "Admin B", "body": "Second", "image_url": "https://example.com/b.jpg",
+            "starts_at": starts, "ends_at": ends, "is_active": True, "priority": 50,
+            "target_audience": "customer",
+        }, headers=self._headers("admin1", "admin"))
+        self.assertEqual(r2.status_code, 201)
+        ad_b = r2.get_json()["uid"]
+
+        # Vendor creates ad -> pending until approved
+        rv = self.client.post("/vendor/advertisements", json={
+            "title": "Vendor V", "body": "Local", "image_url": "https://example.com/v.jpg",
+            "starts_at": starts, "ends_at": ends, "priority": 900,
+            "target_audience": "all",
+        }, headers=self._headers("vend1", "vendor"))
+        self.assertEqual(rv.status_code, 201)
+        ad_v = rv.get_json()["uid"]
+        self.assertEqual(rv.get_json()["approval_status"], "pending_approval")
+
+        # Approve vendor ad
+        mod = self.client.post(f"/admin/advertisements/{ad_v}/moderate", json={
+            "status": "approved", "revision": 1,
+        }, headers=self._headers("admin1", "admin"))
+        self.assertEqual(mod.status_code, 200)
+
+        # Customer sees Admin A first (Admin > Vendor even when Vendor priority=900)
+        g1 = self.client.get("/advertisements/active", headers=self._headers("cust1", "customer"))
+        self.assertEqual(g1.get_json()["uid"], ad_a)
+
+        # Record displayed for A (hits hourly_cap=1) + idempotent replay
+        ev1 = self.client.post(f"/advertisements/{ad_a}/events", json={
+            "event": "displayed", "idempotency_key": "disp-a-1",
+        }, headers=self._headers("cust1", "customer"))
+        self.assertEqual(ev1.status_code, 201)
+        ev1_rep = self.client.post(f"/advertisements/{ad_a}/events", json={
+            "event": "displayed", "idempotency_key": "disp-a-1",
+        }, headers=self._headers("cust1", "customer"))
+        self.assertEqual(ev1_rep.status_code, 200)
+        self.assertTrue(ev1_rep.get_json()["idempotent_replay"])
+
+        # Next fetch skips capped A and rotates to Admin B
+        g2 = self.client.get("/advertisements/active", headers=self._headers("cust1", "customer"))
+        self.assertEqual(g2.get_json()["uid"], ad_b)
+
+        # Vendor workspace only sees Vendor V (target_audience='all'), not customer-only Admin A/B
+        gv = self.client.get("/advertisements/active?workspace=vendor", headers=self._headers("vend1", "vendor"))
+        self.assertEqual(gv.get_json()["uid"], ad_v)
+
+    def test_bug_f_bundle_quantity_price_calculation_and_per_user_limit(self):
+        from datetime import datetime, timedelta, timezone
+        from routes.discounts import evaluate_promotion
+        now = datetime.now(timezone.utc)
+        promo = {
+            "title": "Coconut Water Bundle",
+            "status": "approved",
+            "revision": 1,
+            "approved_revision": 1,
+            "starts_at": (now - timedelta(hours=1)).isoformat(),
+            "ends_at": (now + timedelta(days=2)).isoformat(),
+            "vendor_id": "vend1",
+            "shop_id": "vend1",
+            "target_type": "product",
+            "product_id": "coco1",
+            "discount_type": "bundle_quantity_price",
+            "discount_value": 100.0,
+            "bundle_quantity": 2,
+            "bundle_price": 100.0,
+            "per_user_usage_limit": 1,
+        }
+        # Qty 1 -> ineligible
+        ok1, d1, _, _, _ = evaluate_promotion("p1", promo, "vend1", [("coco1", 7500)], line_quantities={"coco1": 1}, customer_redemptions=0)
+        self.assertFalse(ok1)
+        self.assertEqual(d1, 0)
+        # Qty 2 -> ₹50 off (2 for ₹100 instead of ₹150)
+        ok2, d2, _, _, _ = evaluate_promotion("p1", promo, "vend1", [("coco1", 15000)], line_quantities={"coco1": 2}, customer_redemptions=0)
+        self.assertTrue(ok2)
+        self.assertEqual(d2, 5000)
+        # Qty 3 -> ₹50 off (1 bundle + 1 regular = ₹175)
+        ok3, d3, _, _, _ = evaluate_promotion("p1", promo, "vend1", [("coco1", 22500)], line_quantities={"coco1": 3}, customer_redemptions=0)
+        self.assertTrue(ok3)
+        self.assertEqual(d3, 5000)
+        # Qty 4 -> ₹100 off (2 bundles = ₹200, NOT capped by per_user_usage_limit=1)
+        ok4, d4, _, _, _ = evaluate_promotion("p1", promo, "vend1", [("coco1", 30000)], line_quantities={"coco1": 4}, customer_redemptions=0)
+        self.assertTrue(ok4)
+        self.assertEqual(d4, 10000)
+        # Order 2 when customer_redemptions=1 -> blocked by per_user_usage_limit=1
+        ok_used, d_used, _, _, _ = evaluate_promotion("p1", promo, "vend1", [("coco1", 15000)], line_quantities={"coco1": 2}, customer_redemptions=1)
+        self.assertFalse(ok_used)
+        self.assertEqual(d_used, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

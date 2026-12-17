@@ -329,7 +329,7 @@ def bulk_lifecycle_action():
     expected_revisions = payload.get("expected_revisions") or {}
     if not isinstance(order_ids, list) or not order_ids or len(order_ids) > 50:
         raise KhataError("order_ids must be a non-empty list of at most 50 order IDs")
-    if action not in ("advance", "accept", "start_preparing", "mark_ready"):
+    if action not in ("advance", "accept", "start_preparing", "mark_ready", "deliver"):
         raise KhataError("Invalid bulk action")
     if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 200:
         raise KhataError("Invalid request_id")
@@ -354,6 +354,7 @@ def bulk_lifecycle_action():
         "placed": "accept",
         "accepted": "start_preparing",
         "preparing": "mark_ready",
+        "ready": "deliver",
     }
 
     @firestore.transactional
@@ -361,6 +362,8 @@ def bulk_lifecycle_action():
         snaps = [ref.get(transaction=tx) for ref in refs]
         updates = []
         events = []
+        ts = now_iso()
+        aliases = {"accepted": "confirmed", "completed": "delivered"}
         for ref, snap in zip(refs, snaps):
             if not snap.exists:
                 raise KhataError(f"Order {ref.id} not found", 404)
@@ -389,34 +392,83 @@ def bulk_lifecycle_action():
             step_action = stage_to_next.get(current.get("stage")) if action == "advance" else action
             if not step_action:
                 raise KhataError(f"Order {ref.id} cannot advance from stage {current.get('stage')}", 409)
-            try:
-                lifecycle, status = transition(current, step_action)
-            except ValueError as exc:
-                raise KhataError(f"{ref.id}: {exc}", 409) from None
+            extra_changes = {}
+            cash_writes = []
+            if step_action == "deliver":
+                if current.get("stage") != "ready":
+                    raise KhataError(f"{ref.id}: Order lifecycle transition is not allowed", 409)
+                if order.get("payment_method") in {"razorpay", "upi"} and order.get("payment_status") != "paid":
+                    raise KhataError("Online payment must be captured before fulfillment", 409)
+                for item in order.get("items") or []:
+                    if isinstance(item, dict):
+                        item_status = (item.get("preparation_status") or item.get("status") or "").strip().lower()
+                        if item_status and item_status not in {"packed", "ready", "delivered", "completed"}:
+                            raise KhataError("All items in this order must be packed/ready before confirming delivery", 409)
+                batch_id = order.get("batch_id")
+                if batch_id:
+                    siblings = tx.get(col(CUSTOMER_ORDERS).where(filter=FieldFilter("batch_id", "==", batch_id)))
+                    for sib_snap in siblings:
+                        if sib_snap.id == ref.id or sib_snap.id in seen_ids:
+                            continue
+                        sib = sib_snap.to_dict() or {}
+                        if sib.get("vendor_id") != order.get("vendor_id") or sib.get("customer_id") != order.get("customer_id"):
+                            continue
+                        sib_status = aliases.get((sib.get("status") or "").strip().lower(), (sib.get("status") or "").strip().lower())
+                        if sib_status in {"cancelled", "rejected", "removed"}:
+                            continue
+                        sib_stage = project(sib).get("stage")
+                        if sib_status not in {"packed", "delivered"} or sib_stage in {"placed", "accepted", "preparing"}:
+                            raise KhataError("All items in this order must be packed/ready before confirming delivery", 409)
+                status = "delivered"
+                if order.get("payment_method") == "cash":
+                    extra_changes.update({
+                        "payment_status": "paid",
+                        "partial_amount_paid": order.get("total_price", 0),
+                        "due_amount": 0.0,
+                    })
+                    cash_writes = cash_collection_plan(tx, order, lookup=doc, collection=col)
+                patched = legacy_patch(order, {"status": "delivered", **extra_changes})
+                lifecycle = patched.get("lifecycle") or {
+                    "version": 2,
+                    "stage": "delivered",
+                    "revision": int(current.get("revision") or 0) + 1,
+                    "provenance": current.get("provenance") or "legacy_unknown",
+                }
+            else:
+                try:
+                    lifecycle, status = transition(current, step_action)
+                except ValueError as exc:
+                    raise KhataError(f"{ref.id}: {exc}", 409) from None
             result = {"status": status, "lifecycle": lifecycle}
             receipts[key] = {**fingerprint, "result": result}
             updates.append({"order_id": ref.id, **result})
-            events.append((ref, order, status, lifecycle, receipts))
+            events.append((ref, order, status, lifecycle, receipts, extra_changes, cash_writes))
 
-        ts = now_iso()
         out_events = []
-        for ref, order, status, lifecycle, receipts in events:
+        notified_groups = set()
+        for ref, order, status, lifecycle, receipts, extra_changes, cash_writes in events:
             tx.update(ref, {
                 "status": status,
                 "lifecycle": lifecycle,
                 "lifecycle_receipts": receipts,
                 "updated_at": ts,
+                **extra_changes,
             })
-            event = notification_data(
-                order["customer_id"],
-                "order_status",
-                "Order status updated",
-                f"Your order is {status}.",
-                ref.id,
-                workspace_type="customer",
-            )
-            tx.set(col(NOTIFICATIONS).document(), event)
-            out_events.append(event)
+            for batch_ref, batch_changes in cash_writes:
+                tx.set(batch_ref, batch_changes, merge=True)
+            group_key = (order["customer_id"], order.get("batch_id") or ref.id)
+            if group_key not in notified_groups:
+                notified_groups.add(group_key)
+                event = notification_data(
+                    order["customer_id"],
+                    "order_status",
+                    "Order status updated",
+                    f"Your order is {status}.",
+                    ref.id,
+                    workspace_type="customer",
+                )
+                tx.set(col(NOTIFICATIONS).document(), event)
+                out_events.append(event)
         return {"updated": updates, "count": len(updates), "action": action}, out_events
 
     result, events = apply(db().transaction())

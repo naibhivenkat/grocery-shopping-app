@@ -245,9 +245,6 @@ def evaluate_promotion(
         eligible_bundles = total_qty // bundle_qty
         if normalized.get('max_bundles_per_order') is not None:
             eligible_bundles = min(eligible_bundles, int(normalized['max_bundles_per_order']))
-        if isinstance(per_user_limit, int) and per_user_limit > 0:
-            remaining_user_offers = max(0, per_user_limit - customer_used)
-            eligible_bundles = min(eligible_bundles, remaining_user_offers)
         if eligible_bundles <= 0:
             return False, 0, 'You have reached your usage limit for this offer.', normalized, eligible
         bundle_units = eligible_bundles * bundle_qty

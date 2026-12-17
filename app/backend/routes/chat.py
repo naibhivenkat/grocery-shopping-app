@@ -1,11 +1,16 @@
 """Private customer/shop/provider chat with atomic messages and notifications."""
 import hashlib
+import io
 import json
+import os
+import re
+import uuid
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
-from firebase_admin import firestore
-from flask import Blueprint, g, jsonify, request
+from firebase_admin import firestore, storage
+from flask import Blueprint, Response, current_app, g, jsonify, request
 from google.cloud.firestore_v1.base_query import FieldFilter
+from PIL import Image, UnidentifiedImageError
 from auth_utils import require_role
 from db import CHAT_ROOMS, MESSAGES, NOTIFICATIONS, USERS, col, db, doc, now_iso, to_dict
 from routes.khata import KhataError, _khata_error, _payload, _identifier, _text
@@ -13,6 +18,40 @@ from notification_delivery import notification_data, deliver_push
 
 chat_bp = Blueprint("chat", __name__)
 chat_bp.register_error_handler(KhataError, _khata_error)
+CHAT_ATTACHMENTS = "chat_attachments"
+MAX_CHAT_ATTACHMENT_BYTES = 10 * 1024 * 1024
+MAX_CHAT_ATTACHMENT_REQUEST_BYTES = MAX_CHAT_ATTACHMENT_BYTES + 64 * 1024
+
+_DOC_TYPES = {
+    "pdf": {"mimes": {"application/pdf"}, "canonical": "application/pdf"},
+    "doc": {"mimes": {"application/msword", "application/octet-stream"}, "canonical": "application/msword"},
+    "docx": {
+        "mimes": {
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/octet-stream",
+            "application/zip",
+        },
+        "canonical": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    },
+    "xls": {"mimes": {"application/vnd.ms-excel", "application/octet-stream"}, "canonical": "application/vnd.ms-excel"},
+    "xlsx": {
+        "mimes": {
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "application/octet-stream",
+            "application/zip",
+        },
+        "canonical": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    },
+    "txt": {"mimes": {"text/plain", "application/octet-stream"}, "canonical": "text/plain"},
+    "csv": {"mimes": {"text/csv", "application/csv", "text/plain", "application/vnd.ms-excel"}, "canonical": "text/csv"},
+}
+_IMG_EXTS = {
+    "jpg": ("JPEG", "image/jpeg"),
+    "jpeg": ("JPEG", "image/jpeg"),
+    "png": ("PNG", "image/png"),
+    "webp": ("WEBP", "image/webp"),
+}
+
 _ROOM_FIELDS = {
     "uid", "customer_id", "vendor_id", "order_id", "shop_id", "order_reference",
     "customer_name", "vendor_name", "last_message", "last_message_at", "created_at",
@@ -21,6 +60,7 @@ _ROOM_FIELDS = {
 _MESSAGE_FIELDS = {
     "uid", "chat_room_id", "order_id", "sender_id", "text",
     "attachment_url", "attachment_type", "attachment_name",
+    "attachment_size", "attachment_mime",
     "status", "delivered_at", "read_at", "created_at",
 }
 _ORDER_CHAT_DAILY_LIMIT = 20
@@ -210,6 +250,144 @@ def delete_message_for_me(room_id, message_id):
     return jsonify(soft_delete(db().transaction()))
 
 
+def _validate_chat_attachment(raw, filename, declared_mime):
+    if not raw:
+        raise KhataError("Attachment file is empty", 422)
+    if len(raw) > MAX_CHAT_ATTACHMENT_BYTES:
+        raise KhataError("Attachment exceeds 10 MiB limit", 413)
+    base = os.path.basename((filename or "").strip())
+    ext = base.rsplit(".", 1)[-1].lower() if "." in base else ""
+    safe_base = re.sub(r"[^A-Za-z0-9._ -]", "_", base)[:160] or (f"attachment.{ext}" if ext else "attachment.bin")
+    mime = (declared_mime or "").split(";")[0].strip().lower()
+
+    if ext in _IMG_EXTS:
+        expected_fmt, canonical_mime = _IMG_EXTS[ext]
+        if mime and mime not in {canonical_mime, "image/jpg", "application/octet-stream"}:
+            raise KhataError("Image MIME type does not match extension", 415)
+        try:
+            with Image.open(io.BytesIO(raw)) as img:
+                if img.format != expected_fmt:
+                    raise KhataError("Image content does not match its extension", 415)
+                img.verify()
+        except (UnidentifiedImageError, OSError, ValueError):
+            raise KhataError("Invalid image attachment", 415) from None
+        return safe_base, canonical_mime, "image"
+
+    if ext not in _DOC_TYPES:
+        raise KhataError("Unsupported file type. Allowed: PDF, DOC, DOCX, XLS, XLSX, TXT, CSV, JPG, PNG, WEBP", 415)
+    spec = _DOC_TYPES[ext]
+    if mime and mime not in spec["mimes"]:
+        raise KhataError("File MIME type does not match its extension", 415)
+
+    if ext == "pdf":
+        if not raw.startswith(b"%PDF-"):
+            raise KhataError("Invalid PDF file signature", 415)
+    elif ext in {"docx", "xlsx"}:
+        if not (raw.startswith(b"PK\x03\x04") or raw.startswith(b"PK\x05\x06")):
+            raise KhataError(f"Invalid {ext.upper()} archive signature", 415)
+    elif ext in {"doc", "xls"}:
+        if not raw.startswith(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1"):
+            raise KhataError(f"Invalid {ext.upper()} document signature", 415)
+    elif ext in {"txt", "csv"}:
+        if b"\x00" in raw:
+            raise KhataError(f"Binary content is not allowed in {ext.upper()} files", 415)
+        try:
+            raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise KhataError(f"{ext.upper()} file must be valid UTF-8 text", 415) from None
+    return safe_base, spec["canonical"], "file"
+
+
+@chat_bp.post("/chat/rooms/<room_id>/attachments")
+@require_role("customer", "vendor", "service")
+def upload_chat_attachment(room_id):
+    room_id = _room_identifier(room_id)
+    _owned_room(room_id)
+    if request.mimetype != "multipart/form-data":
+        raise KhataError("Use multipart/form-data with one file field named file", 415)
+    if request.content_length is not None and request.content_length > MAX_CHAT_ATTACHMENT_REQUEST_BYTES:
+        raise KhataError("Attachment upload exceeds 10 MiB limit", 413)
+    if set(request.files) != {"file"} or len(request.files.getlist("file")) != 1:
+        raise KhataError("Provide exactly one file field named file", 422)
+    upload = request.files["file"]
+    try:
+        raw = upload.stream.read(MAX_CHAT_ATTACHMENT_BYTES + 1)
+    finally:
+        upload.close()
+    safe_name, canonical_mime, att_type = _validate_chat_attachment(
+        raw, upload.filename, upload.mimetype
+    )
+    bucket_name = os.getenv("FIREBASE_STORAGE_BUCKET", "").strip()
+    if not bucket_name or "/" in bucket_name or ":" in bucket_name:
+        raise KhataError("Attachment storage is not configured", 503)
+    attachment_id = f"att_{uuid.uuid4().hex}"
+    ext = safe_name.rsplit(".", 1)[-1].lower() if "." in safe_name else "bin"
+    storage_path = f"chat_attachments/{room_id}/{attachment_id}.{ext}"
+    try:
+        bucket = storage.bucket(name=bucket_name)
+        blob = bucket.blob(storage_path)
+        blob.metadata = {"room_id": room_id, "uploader_id": g.user_id}
+        blob.cache_control = "private, max-age=300"
+        blob.upload_from_string(raw, content_type=canonical_mime, if_generation_match=0, timeout=30)
+    except Exception:
+        current_app.logger.warning("Chat attachment upload failed", exc_info=False)
+        raise KhataError("Attachment storage is temporarily unavailable", 503) from None
+
+    created_at = now_iso()
+    attachment_url = f"/chat/rooms/{room_id}/attachments/{attachment_id}"
+    doc(CHAT_ATTACHMENTS, attachment_id).set({
+        "uid": attachment_id,
+        "chat_room_id": room_id,
+        "uploader_id": g.user_id,
+        "storage_path": storage_path,
+        "filename": safe_name,
+        "content_type": canonical_mime,
+        "size_bytes": len(raw),
+        "attachment_type": att_type,
+        "created_at": created_at,
+    })
+    return jsonify({
+        "attachment_id": attachment_id,
+        "attachment_url": attachment_url,
+        "attachment_type": att_type,
+        "attachment_name": safe_name,
+        "attachment_mime": canonical_mime,
+        "attachment_size": len(raw),
+    }), 201
+
+
+@chat_bp.get("/chat/rooms/<room_id>/attachments/<attachment_id>")
+@require_role("customer", "vendor", "service")
+def download_chat_attachment(room_id, attachment_id):
+    room_id = _room_identifier(room_id)
+    attachment_id = _identifier(attachment_id, "attachment_id")
+    _owned_room(room_id)
+    snap = doc(CHAT_ATTACHMENTS, attachment_id).get()
+    if not snap.exists:
+        raise KhataError("Attachment not found", 404)
+    meta = snap.to_dict() or {}
+    if meta.get("chat_room_id") != room_id:
+        raise KhataError("Attachment does not belong to this room", 403)
+    bucket_name = os.getenv("FIREBASE_STORAGE_BUCKET", "").strip()
+    if not bucket_name or "/" in bucket_name or ":" in bucket_name:
+        raise KhataError("Attachment storage is not configured", 503)
+    try:
+        raw = storage.bucket(name=bucket_name).blob(meta["storage_path"]).download_as_bytes(timeout=30)
+    except Exception:
+        current_app.logger.warning("Chat attachment download failed", exc_info=False)
+        raise KhataError("Attachment could not be retrieved", 503) from None
+    safe_name = re.sub(r'["\\\r\n]', "_", str(meta.get("filename") or "attachment"))[:160]
+    return Response(
+        raw,
+        mimetype=meta.get("content_type") or "application/octet-stream",
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_name}"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, max-age=300",
+        },
+    )
+
+
 @chat_bp.post("/chat/rooms/<room_id>/messages")
 @require_role("customer", "vendor", "service")
 def send_message(room_id):
@@ -218,16 +396,23 @@ def send_message(room_id):
     attachment_url = (payload.get("attachment_url") or "").strip() or None
     attachment_type = (payload.get("attachment_type") or "").strip().lower() or None
     attachment_name = _text(payload.get("attachment_name"), "attachment_name", 200) if payload.get("attachment_name") else None
-
-    if attachment_url is not None:
-        if not attachment_url.startswith("https://") or len(attachment_url) > 2048:
-            raise KhataError("attachment_url must be a valid HTTPS URL", 422)
-        if attachment_type not in {"image", "file"}:
-            attachment_type = "image"
-    if not text and not attachment_url:
-        raise KhataError("text is required")
+    attachment_mime = _text(payload.get("attachment_mime"), "attachment_mime", 150) if payload.get("attachment_mime") else None
+    attachment_size = payload.get("attachment_size")
+    if attachment_size is not None:
+        if isinstance(attachment_size, bool) or not isinstance(attachment_size, int) or attachment_size < 0:
+            raise KhataError("attachment_size must be a nonnegative integer", 422)
 
     room_id = _room_identifier(room_id)
+    if attachment_url is not None:
+        valid_private_prefix = f"/chat/rooms/{room_id}/attachments/"
+        is_https = attachment_url.startswith("https://")
+        is_private = attachment_url.startswith(valid_private_prefix) and ".." not in attachment_url
+        if (not is_https and not is_private) or len(attachment_url) > 2048:
+            raise KhataError("attachment_url must be a valid HTTPS URL or room attachment path", 422)
+        if attachment_type not in {"image", "file"}:
+            attachment_type = "file" if is_private else "image"
+    if not text and not attachment_url:
+        raise KhataError("text is required")
     key = request.headers.get("Idempotency-Key") or payload.get("idempotency_key")
     if key is not None:
         key = _text(key, "idempotency_key", 200)
@@ -289,6 +474,8 @@ def send_message(room_id):
             "attachment_url": attachment_url,
             "attachment_type": attachment_type,
             "attachment_name": attachment_name,
+            "attachment_size": attachment_size,
+            "attachment_mime": attachment_mime,
             "status": "delivered",
             "delivered_at": timestamp,
             "read_at": None,
