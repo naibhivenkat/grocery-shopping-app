@@ -755,6 +755,7 @@ def evaluate_cart_promotions():
         requested_promo_id = None
 
     lines = []
+    line_quantities = {}
     vendor_ids = set()
     subtotal_paise = 0
 
@@ -802,6 +803,7 @@ def evaluate_cart_promotions():
             gross = line_paise(price_paise, qty, item)
             subtotal_paise += gross
             lines.append((item_id, gross))
+            line_quantities[item_id] = line_quantities.get(item_id, 0) + qty
 
     if len(vendor_ids) != 1:
         raise PromotionError("Evaluate offers for one business at a time", 422)
@@ -838,6 +840,7 @@ def evaluate_cart_promotions():
             now=now,
             customer_redemptions=customer_used,
             is_new_customer=is_new_platform if is_plat else is_new_biz,
+            line_quantities=line_quantities,
         )
         if requested_code and (promo.get("promo_code") or "").upper() == requested_code:
             matched_code_snap = (snap, promo, ok, disc_paise, reason, normalized)

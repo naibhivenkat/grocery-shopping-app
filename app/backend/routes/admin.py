@@ -1,3 +1,4 @@
+import hashlib
 from auth_utils import (
     require_role,
     verify_password,
@@ -507,10 +508,26 @@ def admin_products():
         if not isinstance(image_urls, list):
             image_urls = []
 
-        try:
-            stock = _stock(product.get("stock_quantity", 0))
-        except KhataError:
-            stock = 0
+        if product.get("track_stock") is False or product.get("stock_quantity") is None:
+            product["track_stock"] = False
+            product["has_stock"] = True
+            product["stock_status"] = "Optional"
+        else:
+            try:
+                stock = _stock(product.get("stock_quantity", 0))
+            except KhataError:
+                stock = 0
+            product["track_stock"] = True
+            product["has_stock"] = stock > 0
+            product["stock_status"] = (
+                "Out of Stock"
+                if stock <= 0
+                else (
+                    "Low Stock"
+                    if stock < 10
+                    else "In Stock"
+                )
+            )
 
         product["total_images"] = len(image_urls)
 
@@ -518,22 +535,10 @@ def admin_products():
             image_urls[0] if image_urls else ""
         )
 
-        product["has_stock"] = stock > 0
-
         product["status"] = (
             "Available"
             if product.get("is_available", True)
             else "Disabled"
-        )
-
-        product["stock_status"] = (
-            "Out of Stock"
-            if stock <= 0
-            else (
-                "Low Stock"
-                if stock < 10
-                else "In Stock"
-            )
         )
 
         products.append(product)
@@ -564,10 +569,16 @@ def get_product(product_id):
     if not isinstance(images, list):
         images = []
 
-    try:
-        stock = _stock(product.get("stock_quantity", 0))
-    except KhataError:
-        stock = 0
+    if product.get("track_stock") is False or product.get("stock_quantity") is None:
+        product["track_stock"] = False
+        product["has_stock"] = True
+    else:
+        try:
+            stock = _stock(product.get("stock_quantity", 0))
+        except KhataError:
+            stock = 0
+        product["track_stock"] = True
+        product["has_stock"] = stock > 0
 
     product["total_images"] = len(images)
 
@@ -581,8 +592,6 @@ def get_product(product_id):
         else "Disabled"
     )
 
-    product["has_stock"] = stock > 0
-
     return jsonify(product)
 
 
@@ -593,14 +602,23 @@ import uuid
 @require_role("admin", "super_admin")
 def create_product():
     body = _payload()
+    idem_key = (request.headers.get("Idempotency-Key") or body.get("request_id") or "").strip()
     vendor_id = _identifier(body.get("vendor_id"), "vendor_id")
-    editable = {key: value for key, value in body.items() if key not in {"vendor_id", "vendor_name", "vendor_email", "vendor_phone", "vendor_shop_description"}}
+    editable = {key: value for key, value in body.items() if key not in {"vendor_id", "vendor_name", "vendor_email", "vendor_phone", "vendor_shop_description", "request_id"}}
     product = _item_patch(editable, creating=True)
-    if product.get("is_available") and product["stock_quantity"] == 0:
+    if product.get("is_available") and product.get("track_stock", True) and product.get("stock_quantity") == 0:
         raise KhataError("An item with no stock cannot be available")
-    ref = col(SHOP_ITEMS).document()
+    if idem_key:
+        det_id = "prod_" + hashlib.sha256(f"{g.user_id}:{vendor_id}:{idem_key}".encode("utf-8")).hexdigest()[:24]
+        ref = doc(SHOP_ITEMS, det_id)
+    else:
+        ref = col(SHOP_ITEMS).document()
     @firestore.transactional
     def create(tx):
+        if idem_key:
+            existing = ref.get(transaction=tx)
+            if existing.exists:
+                return True
         snap = doc(USERS, vendor_id).get(transaction=tx)
         vendor = snap.to_dict() or {}
         if not snap.exists or vendor.get("role") != "vendor" or vendor.get("is_suspended"):
@@ -610,9 +628,11 @@ def create_product():
                      "vendor_phone": vendor.get("phone"), "vendor_email": vendor.get("email"), "city_id": vendor.get("city_id"),
                      "vendor_shop_description": vendor.get("shop_address"), "created_at": now_iso(), "updated_at": now_iso()})
         apply_usage()
-    create(db().transaction())
-    log_admin_action(g.user_id, getattr(g, "user_email", ""), "Create Product", ref.id, "product")
-    return jsonify({"success": True, "uid": ref.id})
+        return False
+    already_existed = create(db().transaction())
+    if not already_existed:
+        log_admin_action(g.user_id, getattr(g, "user_email", ""), "Create Product", ref.id, "product")
+    return jsonify({"success": True, "uid": ref.id, "already_exists": already_existed})
 
 
 @admin_bp.put("/admin/products/<product_id>")
@@ -632,7 +652,9 @@ def update_product(product_id):
             raise KhataError("Create a new product to change its inventory measurement", 409)
         if any(field in changes for field in ("stock_quantity", "low_stock_threshold")):
             acknowledge(current, changes.get("stock_unit"))
-        if changes.get("is_available") is True and _stock(changes.get("stock_quantity", current.get("stock_quantity", 0))) == 0:
+        track_stock = changes.get("track_stock", current.get("track_stock", True))
+        stock_val = changes["stock_quantity"] if "stock_quantity" in changes else current.get("stock_quantity", 0)
+        if changes.get("is_available") is True and track_stock is not False and stock_val is not None and _stock(stock_val) == 0:
             raise KhataError("An item with no stock cannot be available")
         tx.update(ref, {**changes, "updated_at": now_iso()})
     update(db().transaction())

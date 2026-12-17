@@ -22,7 +22,7 @@ product_import_bp.register_error_handler(KhataError, _khata_error)
 product_import_bp.register_error_handler(subscriptions.SubscriptionError, subscription_error)
 MAX_BYTES = 2 * 1024 * 1024
 MAX_ROWS = 200
-FIELDS = ("name", "category", "description", "price", "stock_quantity", "selling_unit", "pricing_quantity", "stock_unit")
+FIELDS = ("name", "category", "description", "price", "stock_quantity", "track_stock", "selling_unit", "pricing_quantity", "stock_unit")
 
 
 def parse_products(contents, filename):
@@ -65,8 +65,20 @@ def parse_products(contents, filename):
                 raise KhataError(f"Row {row_number}: replace formulas with values")
             values = dict(zip(names, row))
             # Excel represents an integral numeric cell as either int or float.
+            raw_track = values.get("track_stock")
+            if isinstance(raw_track, str):
+                t_lower = raw_track.strip().lower()
+                if t_lower in {"false", "0", "no", "n"}:
+                    values["track_stock"] = False
+                elif t_lower in {"true", "1", "yes", "y"}:
+                    values["track_stock"] = True
             stock = values.get("stock_quantity")
-            if isinstance(stock, float) and stock.is_integer():
+            if values.get("track_stock") is False and stock in (None, "", "optional", "unlimited"):
+                values["stock_quantity"] = None
+            elif isinstance(stock, str) and stock.strip().lower() in {"optional", "unlimited"}:
+                values["track_stock"] = False
+                values["stock_quantity"] = None
+            elif isinstance(stock, float) and stock.is_integer():
                 values["stock_quantity"] = int(stock)
             basis = values.get("pricing_quantity")
             if isinstance(basis, float) and basis.is_integer():

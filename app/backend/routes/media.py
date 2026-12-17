@@ -39,7 +39,31 @@ def _error(error):
     return jsonify({"detail": error.detail}), error.status
 
 
-def _normalize_image(raw, declared_mime):
+THUMBNAIL_MAX_BYTES = 5 * 1024  # 5 KB target for avatar thumbnails
+_VALID_PURPOSES = {"catalog", "avatar", "thumbnail", "chat"}
+
+
+def _compress_thumbnail(oriented_img):
+    """Compress a thumbnail preserving aspect ratio, targeting <= 5 KB."""
+    has_alpha = "A" in oriented_img.getbands() or "transparency" in oriented_img.info
+    mode = "RGBA" if has_alpha else "RGB"
+    best = None
+    for side in (128, 96, 64, 48):
+        thumb = oriented_img.copy()
+        thumb.thumbnail((side, side), Image.Resampling.LANCZOS)
+        clean = Image.new(mode, thumb.size)
+        clean.paste(thumb.convert(mode))
+        for q in (60, 45, 30, 20):
+            out = io.BytesIO()
+            clean.save(out, format="WEBP", quality=q, method=6)
+            data = out.getvalue()
+            best = (data, "webp", "image/webp", clean.width, clean.height)
+            if len(data) <= THUMBNAIL_MAX_BYTES:
+                return best
+    return best
+
+
+def _normalize_image(raw, declared_mime, purpose="catalog"):
     if declared_mime not in FORMATS.values():
         raise ImageUploadError("file must be a JPEG, PNG or WebP image", 415)
     if not raw:
@@ -63,13 +87,19 @@ def _normalize_image(raw, declared_mime):
             with Image.open(io.BytesIO(raw)) as image:
                 image.load()
                 oriented = ImageOps.exif_transpose(image)
-                oriented.thumbnail((MAX_OUTPUT_SIDE, MAX_OUTPUT_SIDE), Image.Resampling.LANCZOS)
+                if purpose == "thumbnail":
+                    return _compress_thumbnail(oriented)
+                max_side = 512 if purpose == "avatar" else MAX_OUTPUT_SIDE
+                oriented.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
                 has_alpha = "A" in oriented.getbands() or "transparency" in oriented.info
                 # New image objects have no source EXIF, ICC, comments or text.
                 clean = Image.new("RGBA" if has_alpha else "RGB", oriented.size)
                 clean.paste(oriented.convert(clean.mode))
                 output = io.BytesIO()
-                if has_alpha:
+                if purpose == "avatar":
+                    clean.save(output, format="WEBP", quality=75, method=4)
+                    extension, mime = "webp", "image/webp"
+                elif has_alpha:
                     clean.save(output, format="PNG", optimize=True)
                     extension, mime = "png", "image/png"
                 else:
@@ -87,8 +117,14 @@ def _normalize_image(raw, declared_mime):
 
 
 @media_bp.post("/media/images")
-@require_role("vendor", "service", "admin", "super_admin")
+@require_role("customer", "vendor", "service", "admin", "super_admin")
 def upload_image():
+    purpose = (request.args.get("purpose") or "catalog").strip().lower()
+    if purpose not in _VALID_PURPOSES:
+        raise ImageUploadError("Invalid upload purpose", 422)
+    role = str(getattr(g, "user_role", "") or "").strip().lower()
+    if role == "customer" and purpose not in {"avatar", "thumbnail", "chat"}:
+        raise ImageUploadError("Customer accounts can only upload avatar, thumbnail, or chat images", 403)
     if (not isinstance(g.user_id, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", g.user_id)
         or g.user_id in (".", "..")):
         raise ImageUploadError("Account cannot upload images", 403)
@@ -107,14 +143,15 @@ def upload_image():
         raw = upload.stream.read(MAX_IMAGE_BYTES + 1)
     finally:
         upload.close()
-    normalized, extension, mime, width, height = _normalize_image(raw, upload.mimetype)
+    normalized, extension, mime, width, height = _normalize_image(raw, upload.mimetype, purpose=purpose)
     bucket_name = os.getenv("FIREBASE_STORAGE_BUCKET", "").strip()
     if not bucket_name or "/" in bucket_name or ":" in bucket_name:
         raise ImageUploadError("Image storage is not configured", 503)
     # User identity is verified from the current database account by require_role.
     # Client-supplied filename, folder, owner and metadata are never used.
     object_id = uuid.uuid4().hex
-    path = f"vendor_images/{g.user_id}/{object_id}.{extension}"
+    folder = "user_images" if role == "customer" or purpose in {"avatar", "thumbnail", "chat"} else "vendor_images"
+    path = f"{folder}/{g.user_id}/{object_id}.{extension}"
     download_token = str(uuid.uuid4())
     try:
         bucket = storage.bucket(name=bucket_name)

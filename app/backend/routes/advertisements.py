@@ -4,9 +4,10 @@ The authenticated feed returns one scheduled advertisement. Session display
 frequency belongs to the client; no customer identifiers or impressions persist.
 """
 from datetime import datetime, timezone
+import hashlib
 
 from firebase_admin import firestore
-from flask import Blueprint, g, jsonify
+from flask import Blueprint, g, jsonify, request
 from google.cloud.firestore_v1.base_query import FieldFilter
 
 from auth_utils import require_role
@@ -135,26 +136,38 @@ def _notify_customers_for_advertisement(ad_id, data):
 @require_role('admin', 'super_admin')
 def create_advertisement():
     payload = _payload()
+    idem_key = (request.headers.get('Idempotency-Key') or '').strip()
     if set(payload) - FIELDS:
         raise KhataError('Unsupported advertisement fields')
     content = _content(payload)
-    ref, audit_ref = col(ADVERTISEMENTS).document(), col(AUDIT_LOGS).document()
+    if idem_key:
+        det_id = 'ad_' + hashlib.sha256(f'{g.user_id}:{idem_key}'.encode('utf-8')).hexdigest()[:24]
+        ref = doc(ADVERTISEMENTS, det_id)
+    else:
+        ref = col(ADVERTISEMENTS).document()
+    audit_ref = col(AUDIT_LOGS).document()
 
     @firestore.transactional
     def create(tx):
         _admin(tx)
+        if idem_key:
+            existing = ref.get(transaction=tx)
+            if existing.exists:
+                return {**to_dict(existing), 'already_exists': True}, False
         timestamp = now_iso()
         data = {**content, 'revision': 1, 'created_by': g.user_id, 'updated_by': g.user_id,
                 'created_at': timestamp, 'updated_at': timestamp, 'deleted_at': None}
         tx.create(ref, data)
         tx.set(audit_ref, {'action': 'advertisement_created', 'advertisement_id': ref.id,
                            'actor_id': g.user_id, 'revision': 1, 'created_at': timestamp})
-        return {**data, 'uid': ref.id}
+        return {**data, 'uid': ref.id, 'already_exists': False}, True
 
-    created = create(db().transaction())
-    for event in _notify_customers_for_advertisement(ref.id, created):
-        deliver_push(event, lookup=doc)
-    return jsonify(created), 201
+    created, is_new = create(db().transaction())
+    if is_new:
+        for event in _notify_customers_for_advertisement(ref.id, created):
+            deliver_push(event, lookup=doc)
+        return jsonify(created), 201
+    return jsonify(created), 200
 
 
 @advertisements_bp.put('/admin/advertisements/<advertisement_id>')

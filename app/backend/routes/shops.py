@@ -544,6 +544,9 @@ def _create_orders(payload, lines):
             for o in prior_orders
         )
         order_lines = [(data["item_id"], data["total_paise"]) for _, _, _, _, data in documents]
+        order_quantities = {}
+        for item_id, qty, _ in prepared:
+            order_quantities[item_id] = order_quantities.get(item_id, 0) + qty
         now_utc = datetime.datetime.now(datetime.timezone.utc)
         applied_promo_snap = None
         if requested_code:
@@ -561,6 +564,7 @@ def _create_orders(payload, lines):
                 now=now_utc,
                 customer_redemptions=customer_redemptions_by_promo.get(applied_promo_snap.id, 0),
                 is_new_customer=is_new_platform_customer if is_plat else is_new_shop_customer,
+                line_quantities=order_quantities,
             )
             if not ok:
                 raise KhataError(reason or f"Promotion code '{requested_code}' cannot be applied", 422)
@@ -586,6 +590,7 @@ def _create_orders(payload, lines):
                 now=now_utc,
                 customer_redemptions=customer_redemptions_by_promo.get(applied_promo_snap.id, 0),
                 is_new_customer=is_new_platform_customer if is_plat else is_new_shop_customer,
+                line_quantities=order_quantities,
             )
             if not ok:
                 raise KhataError(reason or "Selected promotion is not eligible", 422)
@@ -608,6 +613,7 @@ def _create_orders(payload, lines):
                 now=now_utc,
                 customer_redemptions_by_promo=customer_redemptions_by_promo,
                 is_new_customer=is_new_shop_customer,
+                line_quantities=order_quantities,
             )
             best_plat = best_promotion(
                 plat_only,
@@ -616,6 +622,7 @@ def _create_orders(payload, lines):
                 now=now_utc,
                 customer_redemptions_by_promo=customer_redemptions_by_promo,
                 is_new_customer=is_new_platform_customer,
+                line_quantities=order_quantities,
             )
             promotion = best_plat if best_plat["amount_paise"] > best_biz["amount_paise"] else best_biz
             if promotion.get("promotion_id"):
@@ -793,6 +800,8 @@ def cancel_order_atomic(order_id, actor_id, vendor=False, reason=None):
             return None
         if order.get("status") not in {"pending", "confirmed"}:
             raise ValueError("Order cannot be cancelled at this stage")
+        if not vendor and project(order).get("stage") not in {"placed", "accepted"}:
+            raise ValueError("Order cannot be cancelled after preparation starts")
         if order.get("payment_status") == "paid" and _paise(order.get("total_price")) > 0 and order.get("payment_method") in {"razorpay", "upi", "cash"}:
             raise ValueError("Paid orders require an original-method refund before cancellation")
         guard_order_mutation(tx, order, lookup=doc)
@@ -842,7 +851,8 @@ def cancel_order_atomic(order_id, actor_id, vendor=False, reason=None):
                 "customer_id": order["customer_id"], "type": "debit", "amount": amount / 100,
                 "order_id": order_id, "description": "Cancelled Khata order", "created_at": now_iso()})
         event = notification_data(order["customer_id"] if vendor else order["vendor_id"], "order_status",
-            "Order cancelled", "The order was cancelled.", order_id)
+            "Order cancelled", "The order was cancelled.", order_id,
+            workspace_type="customer" if vendor else "vendor")
         tx.set(col(NOTIFICATIONS).document(), event)
         return event
     deliver_push(commit(db().transaction()), lookup=doc)

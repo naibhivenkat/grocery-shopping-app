@@ -187,10 +187,10 @@ def settle_payment_order(intent_id, payment_id, event_id=None):
                     if purpose == "order":
                         updates.update({"partial_amount_paid": data.get("total_price"), "due_amount": 0,
                                         "payment_exempt": _amount_paise(data.get("total_price"), allow_zero=True) == 0})
-                        for recipient in (data.get("customer_id"), data.get("vendor_id")):
+                        for recipient, ws in ((data.get("customer_id"), "customer"), (data.get("vendor_id"), "vendor")):
                             if recipient:
                                 event = notification_data(recipient, "order_payment", "Payment confirmed",
-                                    "Online payment was confirmed.", ref.id)
+                                    "Online payment was confirmed.", ref.id, workspace_type=ws)
                                 events.append(event)
                                 writes.append(("set", doc(NOTIFICATIONS, f"payment_{intent_id}_{ref.id}_{recipient}"), event))
                     elif purpose == "subscription":

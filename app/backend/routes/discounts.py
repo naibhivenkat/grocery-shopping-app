@@ -3,7 +3,10 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from routes.khata import KhataError, _money_paise
 
-RULE_FIELDS = {'discount_type', 'discount_value', 'minimum_order_amount', 'maximum_discount_amount'}
+RULE_FIELDS = {
+    'discount_type', 'discount_value', 'minimum_order_amount', 'maximum_discount_amount',
+    'bundle_quantity', 'bundle_price', 'max_bundles_per_order',
+}
 
 
 def _rule_paise(value, *, allow_zero=False):
@@ -17,9 +20,12 @@ def rules(content):
     kind = content.get('discount_type')
     if kind is None:
         kind = 'none'
-    if not isinstance(kind, str) or kind not in {'none', 'percentage', 'fixed'}:
-        raise KhataError('discount_type must be none, percentage or fixed')
+    if not isinstance(kind, str) or kind not in {'none', 'percentage', 'fixed', 'bundle_quantity_price'}:
+        raise KhataError('discount_type must be none, percentage, fixed or bundle_quantity_price')
     value = content.get('discount_value')
+    bundle_qty = None
+    bundle_price = None
+    max_bundles = None
     if kind == 'percentage':
         if isinstance(value, bool) or not isinstance(value, (str, int, float, Decimal)):
             raise KhataError('Percentage must be a number from 0.01 to 100')
@@ -37,6 +43,24 @@ def rules(content):
             value = _rule_paise(value) / 100
         except KhataError:
             raise KhataError('Fixed discount amount in rupees must be greater than 0 with at most two decimal places') from None
+    elif kind == 'bundle_quantity_price':
+        raw_bq = content.get('bundle_quantity')
+        if isinstance(raw_bq, bool) or not isinstance(raw_bq, int) or raw_bq < 2:
+            raise KhataError('bundle_quantity must be an integer >= 2')
+        bundle_qty = raw_bq
+        raw_bp = content.get('bundle_price')
+        if raw_bp in (None, ''):
+            raise KhataError('bundle_price in rupees is required')
+        try:
+            bundle_price = _rule_paise(raw_bp, allow_zero=True) / 100
+        except KhataError:
+            raise KhataError('bundle_price must be a non-negative amount with at most two decimal places') from None
+        raw_mb = content.get('max_bundles_per_order')
+        if raw_mb is not None:
+            if isinstance(raw_mb, bool) or not isinstance(raw_mb, int) or raw_mb < 1:
+                raise KhataError('max_bundles_per_order must be an integer >= 1')
+            max_bundles = raw_mb
+        value = bundle_price
     else:
         if value is not None and _rule_paise(value, allow_zero=True) != 0:
             raise KhataError('Advertising-only promotions cannot specify a discount value')
@@ -47,8 +71,15 @@ def rules(content):
         maximum = _rule_paise(maximum) / 100
     if kind == 'none':
         minimum, maximum = 0, None
-    return {'discount_type': kind, 'discount_value': value,
-            'minimum_order_amount': minimum, 'maximum_discount_amount': maximum}
+    return {
+        'discount_type': kind,
+        'discount_value': value,
+        'minimum_order_amount': minimum,
+        'maximum_discount_amount': maximum,
+        'bundle_quantity': bundle_qty,
+        'bundle_price': bundle_price,
+        'max_bundles_per_order': max_bundles,
+    }
 
 
 def allocate(lines, discount):
@@ -94,6 +125,7 @@ def evaluate_promotion(
     customer_redemptions=0,
     is_new_customer=None,
     line_categories=None,
+    line_quantities=None,
 ):
     """Evaluate a single promotion against (item_id, gross_paise) lines.
 
@@ -193,6 +225,34 @@ def evaluate_promotion(
         return False, 0, f'Add ₹{shortfall:.2f} more (min order ₹{min_paise / 100:.2f}).', normalized, eligible
     if normalized['discount_type'] == 'fixed':
         raw_discount = _money_paise(normalized['discount_value'])
+    elif normalized['discount_type'] == 'bundle_quantity_price':
+        bundle_qty = normalized.get('bundle_quantity') or 0
+        bundle_price_paise = _money_paise(normalized.get('bundle_price'), allow_zero=True)
+        qty_map = line_quantities or {}
+        unit_prices_paise = []
+        for lid, line_gross in eligible:
+            q = int(qty_map.get(lid) or 0)
+            if q <= 0:
+                continue
+            unit_p = line_gross // q
+            rem = line_gross % q
+            for idx in range(q):
+                unit_prices_paise.append(unit_p + (1 if idx < rem else 0))
+        total_qty = len(unit_prices_paise)
+        if bundle_qty < 2 or total_qty < bundle_qty:
+            need = max(0, bundle_qty - total_qty)
+            return False, 0, f'Add {need} more item(s) to unlock this bundle offer.', normalized, eligible
+        eligible_bundles = total_qty // bundle_qty
+        if normalized.get('max_bundles_per_order') is not None:
+            eligible_bundles = min(eligible_bundles, int(normalized['max_bundles_per_order']))
+        if isinstance(per_user_limit, int) and per_user_limit > 0:
+            remaining_user_offers = max(0, per_user_limit - customer_used)
+            eligible_bundles = min(eligible_bundles, remaining_user_offers)
+        if eligible_bundles <= 0:
+            return False, 0, 'You have reached your usage limit for this offer.', normalized, eligible
+        bundle_units = eligible_bundles * bundle_qty
+        regular_bundle_paise = sum(unit_prices_paise[:bundle_units])
+        raw_discount = max(0, regular_bundle_paise - (eligible_bundles * bundle_price_paise))
     else:
         raw_discount = int((Decimal(gross) * Decimal(str(normalized['discount_value'])) / 100).quantize(Decimal('1'), rounding=ROUND_HALF_UP))
     cap_paise = _money_paise(normalized['maximum_discount_amount'], allow_zero=True) if normalized['maximum_discount_amount'] is not None else None
@@ -208,7 +268,7 @@ def evaluate_promotion(
     return True, discount, None, normalized, eligible
 
 
-def best_promotion(snapshots, vendor_id, lines, now=None, *, include_coded=False, customer_redemptions_by_promo=None, is_new_customer=None):
+def best_promotion(snapshots, vendor_id, lines, now=None, *, include_coded=False, customer_redemptions_by_promo=None, is_new_customer=None, line_quantities=None):
     """Caller reads promotions inside the same stock/order transaction."""
     now = now or datetime.now(timezone.utc)
     choices = []
@@ -225,6 +285,7 @@ def best_promotion(snapshots, vendor_id, lines, now=None, *, include_coded=False
             now=now,
             customer_redemptions=redemptions_map.get(snapshot.id, 0),
             is_new_customer=is_new_customer,
+            line_quantities=line_quantities,
         )
         if ok and discount:
             choices.append((discount, snapshot.id, promotion['revision'], normalized, eligible))

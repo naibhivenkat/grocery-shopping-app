@@ -33,7 +33,10 @@ def _stock(value):
 
 
 def _item_patch(payload, creating=False):
-    allowed = {"name", "description", "price", "category", "stock_quantity", "image_urls", "is_available", "low_stock_threshold"} | UNIT_FIELDS
+    allowed = {
+        "name", "description", "price", "category", "stock_quantity",
+        "track_stock", "image_urls", "is_available", "low_stock_threshold",
+    } | UNIT_FIELDS
     if set(payload) - allowed:
         raise KhataError("Unsupported item fields")
     if not payload:
@@ -50,15 +53,40 @@ def _item_patch(payload, creating=False):
                 raise KhataError("name is required")
     if "price" in payload or creating:
         data["price"] = _money_paise(payload.get("price")) / 100
-    for field in ("stock_quantity", "low_stock_threshold"):
-        if field in payload or (creating and field == "stock_quantity"):
-            data[field] = _stock(payload.get(field, 0))
+
+    if "track_stock" in payload:
+        if not isinstance(payload["track_stock"], bool):
+            raise KhataError("track_stock must be boolean")
+        track_stock = payload["track_stock"]
+        data["track_stock"] = track_stock
+        if not track_stock:
+            if payload.get("stock_quantity") is not None:
+                raise KhataError("Cannot set stock_quantity when track_stock is false")
+            data["stock_quantity"] = None
+        else:
+            if "stock_quantity" in payload or creating:
+                data["stock_quantity"] = _stock(payload.get("stock_quantity", 0))
+    else:
+        if "stock_quantity" in payload and payload.get("stock_quantity") is None:
+            data["track_stock"] = False
+            data["stock_quantity"] = None
+        elif "stock_quantity" in payload or creating:
+            data["stock_quantity"] = _stock(payload.get("stock_quantity", 0))
+            if creating:
+                data["track_stock"] = True
+
+    if "low_stock_threshold" in payload:
+        if payload.get("low_stock_threshold") is None:
+            data["low_stock_threshold"] = None
+        else:
+            data["low_stock_threshold"] = _stock(payload.get("low_stock_threshold"))
+
     if "is_available" in payload:
         if not isinstance(payload["is_available"], bool):
             raise KhataError("is_available must be boolean")
         data["is_available"] = payload["is_available"]
     elif "stock_quantity" in data:
-        data["is_available"] = data["stock_quantity"] > 0
+        data["is_available"] = True if data["stock_quantity"] is None else (data["stock_quantity"] > 0)
     if "image_urls" in payload or creating:
         urls = payload.get("image_urls", [])
         if not isinstance(urls, list) or len(urls) > 10 or any(not isinstance(url, str) or len(url) > 2048 or not url.startswith(("https://", "http://")) for url in urls):
@@ -99,7 +127,7 @@ def list_items():
 @require_role("vendor")
 def add_item():
     data = _item_patch(_payload(), creating=True)
-    if data.get("is_available") and data["stock_quantity"] == 0:
+    if data.get("is_available") and data.get("track_stock", True) and data.get("stock_quantity") == 0:
         raise KhataError("An item with no stock cannot be available")
     ref = col(SHOP_ITEMS).document()
     data = {**_vendor_profile_fields(), **data, "created_at": now_iso()}
@@ -135,8 +163,9 @@ def update_item(item_id):
             raise KhataError("Create a new product to change its inventory measurement", 409)
         if any(field in changes for field in ("stock_quantity", "low_stock_threshold")):
             acknowledge(current, changes.get("stock_unit"))
-        stock = changes.get("stock_quantity", current.get("stock_quantity", 0))
-        if changes.get("is_available") is True and _stock(stock) == 0:
+        track_stock = changes.get("track_stock", current.get("track_stock", True))
+        stock = changes["stock_quantity"] if "stock_quantity" in changes else current.get("stock_quantity", 0)
+        if changes.get("is_available") is True and track_stock is not False and stock is not None and _stock(stock) == 0:
             raise KhataError("An item with no stock cannot be available")
         data = {**changes, "updated_at": now_iso()}
         if current.get("disabled_by_admin") is True:
@@ -286,6 +315,112 @@ def lifecycle_action(order_id):
         return result, event
     result, event = apply(db().transaction())
     if event:
+        deliver_push(event, lookup=doc)
+    return jsonify(result)
+
+
+@vendors_bp.post("/vendors/orders/bulk-lifecycle-actions")
+@require_role("vendor")
+def bulk_lifecycle_action():
+    payload = _payload()
+    order_ids = payload.get("order_ids")
+    action = payload.get("action") or "advance"
+    request_id = payload.get("request_id")
+    expected_revisions = payload.get("expected_revisions") or {}
+    if not isinstance(order_ids, list) or not order_ids or len(order_ids) > 50:
+        raise KhataError("order_ids must be a non-empty list of at most 50 order IDs")
+    if action not in ("advance", "accept", "start_preparing", "mark_ready"):
+        raise KhataError("Invalid bulk action")
+    if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 200:
+        raise KhataError("Invalid request_id")
+    if not isinstance(expected_revisions, dict):
+        raise KhataError("expected_revisions must be an object")
+
+    clean_ids = []
+    seen_ids = set()
+    for oid in order_ids:
+        cid = _identifier(oid, "order_id")
+        if cid not in seen_ids:
+            seen_ids.add(cid)
+            clean_ids.append(cid)
+
+    try:
+        key = hashlib.sha256(f"bulk:{request_id}".encode("utf-8")).hexdigest()
+    except UnicodeEncodeError:
+        raise KhataError("Invalid request_id") from None
+
+    refs = [doc(CUSTOMER_ORDERS, cid) for cid in clean_ids]
+    stage_to_next = {
+        "placed": "accept",
+        "accepted": "start_preparing",
+        "preparing": "mark_ready",
+    }
+
+    @firestore.transactional
+    def apply(tx):
+        snaps = [ref.get(transaction=tx) for ref in refs]
+        updates = []
+        events = []
+        for ref, snap in zip(refs, snaps):
+            if not snap.exists:
+                raise KhataError(f"Order {ref.id} not found", 404)
+            order = snap.to_dict() or {}
+            if order.get("vendor_id") != g.user_id:
+                raise KhataError("Not your order", 403)
+            _lifecycle_guards(tx, order)
+            receipts = dict(order.get("lifecycle_receipts") or {})
+            fingerprint = {
+                "request_id": request_id,
+                "actor_id": g.user_id,
+                "action": action,
+                "order_ids": clean_ids,
+            }
+            previous = receipts.get(key)
+            if previous:
+                if any(previous.get(k) != v for k, v in fingerprint.items()):
+                    raise KhataError("Request id already used with different input", 409)
+                updates.append({"order_id": ref.id, **previous["result"]})
+                continue
+            current = project(order)
+            if ref.id in expected_revisions:
+                exp_rev = expected_revisions[ref.id]
+                if type(exp_rev) is not int or current.get("revision") != exp_rev:
+                    raise KhataError(f"Stale lifecycle revision for {ref.id}", 409)
+            step_action = stage_to_next.get(current.get("stage")) if action == "advance" else action
+            if not step_action:
+                raise KhataError(f"Order {ref.id} cannot advance from stage {current.get('stage')}", 409)
+            try:
+                lifecycle, status = transition(current, step_action)
+            except ValueError as exc:
+                raise KhataError(f"{ref.id}: {exc}", 409) from None
+            result = {"status": status, "lifecycle": lifecycle}
+            receipts[key] = {**fingerprint, "result": result}
+            updates.append({"order_id": ref.id, **result})
+            events.append((ref, order, status, lifecycle, receipts))
+
+        ts = now_iso()
+        out_events = []
+        for ref, order, status, lifecycle, receipts in events:
+            tx.update(ref, {
+                "status": status,
+                "lifecycle": lifecycle,
+                "lifecycle_receipts": receipts,
+                "updated_at": ts,
+            })
+            event = notification_data(
+                order["customer_id"],
+                "order_status",
+                "Order status updated",
+                f"Your order is {status}.",
+                ref.id,
+                workspace_type="customer",
+            )
+            tx.set(col(NOTIFICATIONS).document(), event)
+            out_events.append(event)
+        return {"updated": updates, "count": len(updates), "action": action}, out_events
+
+    result, events = apply(db().transaction())
+    for event in events:
         deliver_push(event, lookup=doc)
     return jsonify(result)
 

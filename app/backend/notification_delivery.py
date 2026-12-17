@@ -20,6 +20,7 @@ def device_token_id(token):
 _VENDOR_NOTIFICATION_PREFIXES = (
     "subscription_",
     "payout_",
+    "campaign_",
 )
 _VENDOR_NOTIFICATION_TYPES = {
     "new_order",
@@ -92,8 +93,11 @@ def deliver_push(event, *, lookup=None):
                 }
                 if event.get("order_id") is not None:
                     fcm_data["order_id"] = str(event["order_id"])
-                    if event.get("workspace_type") is not None:
-                        fcm_data["workspace_type"] = str(event["workspace_type"])
+                if event.get("workspace_type") is not None and (
+                    event.get("order_id") is not None
+                    or (event.get("workspace_type") == "vendor" and event.get("type") != "chat_message")
+                ):
+                    fcm_data["workspace_type"] = str(event["workspace_type"])
                 result["attempted"] += 1
                 msg_id = messaging.send(messaging.Message(token=token,
                     notification=messaging.Notification(title=event["title"], body=event["body"]),

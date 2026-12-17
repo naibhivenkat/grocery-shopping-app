@@ -963,9 +963,21 @@ def _create_or_get_order_bill(vendor_id, order_id, notes=""):
     }
     @firestore.transactional
     def write_bill(tx):
+        existing_snaps = list(tx.get(col("vendor_bills").where(filter=FieldFilter("vendor_id", "==", vendor_id))))
+        for snap_bill in existing_snaps:
+            b_data = snap_bill.to_dict() or {}
+            if b_data.get("status") == "Cancelled":
+                continue
+            if (batch_id and b_data.get("batch_id") == batch_id) or b_data.get("order_id") == active_snaps[0].id:
+                return snap_bill, True
         tx.set(bill_ref, bill_data)
+        return None, False
 
-    write_bill(db().transaction())
+    existing_snap, already_exists = write_bill(db().transaction())
+    if already_exists and existing_snap is not None:
+        shaped = _bill_shape(existing_snap)
+        shaped["already_exists"] = True
+        return shaped, 200
     bill_data["id"] = bill_ref.id
     bill_data["already_exists"] = False
     return bill_data, 201
@@ -1001,10 +1013,17 @@ def create_bill():
     calculated_subtotal = 0.0
     for it in raw_items:
         if not isinstance(it, dict):
-            continue
-        name = str(it.get("name") or "Item").strip()
-        qty = float(it.get("quantity") or 1)
-        rate = float(it.get("rate") or 0)
+            raise KhataError("Each bill item must be an object", 422)
+        name = str(it.get("name") or "").strip()
+        if not name:
+            raise KhataError("Bill item name is required", 422)
+        try:
+            qty = float(it.get("quantity") if it.get("quantity") is not None else 1)
+            rate = float(it.get("rate") if it.get("rate") is not None else 0)
+        except (TypeError, ValueError):
+            raise KhataError("Invalid bill item quantity or rate", 422) from None
+        if qty <= 0 or rate < 0:
+            raise KhataError("Bill item quantity must be positive and rate non-negative", 422)
         tot = round(qty * rate, 2)
         items.append({
             "name": name,
@@ -1014,11 +1033,35 @@ def create_bill():
         })
         calculated_subtotal += tot
 
-    subtotal = float(payload.get("subtotal") or calculated_subtotal)
-    tax = float(payload.get("tax") or 0.0)
-    delivery = float(payload.get("delivery_charge") or 0.0)
-    discount = float(payload.get("discount") or 0.0)
-    grand_total = float(payload.get("grand_total") or max(0.0, round(subtotal + tax + delivery - discount, 2)))
+    if not items:
+        raise KhataError("At least one valid bill item is required", 422)
+
+    try:
+        tax = round(float(payload.get("tax") or 0.0), 2)
+        delivery = round(float(payload.get("delivery_charge") or 0.0), 2)
+        discount = round(float(payload.get("discount") or 0.0), 2)
+    except (TypeError, ValueError):
+        raise KhataError("Invalid tax, delivery_charge, or discount", 422) from None
+    if tax < 0 or delivery < 0 or discount < 0:
+        raise KhataError("Tax, delivery charge, and discount cannot be negative", 422)
+
+    subtotal = round(calculated_subtotal, 2)
+    if payload.get("subtotal") is not None:
+        try:
+            client_sub = round(float(payload.get("subtotal")), 2)
+        except (TypeError, ValueError):
+            raise KhataError("Invalid subtotal", 422) from None
+        if abs(client_sub - subtotal) > 0.01:
+            raise KhataError("Bill subtotal does not match item totals", 422)
+
+    grand_total = max(0.0, round(subtotal + tax + delivery - discount, 2))
+    if payload.get("grand_total") is not None:
+        try:
+            client_total = round(float(payload.get("grand_total")), 2)
+        except (TypeError, ValueError):
+            raise KhataError("Invalid grand_total", 422) from None
+        if abs(client_total - grand_total) > 0.01:
+            raise KhataError("Bill grand_total does not match server calculation", 422)
     status = payload.get("status") or "Issued"
     if status not in {"Draft", "Issued", "Paid", "Cancelled"}:
         status = "Issued"

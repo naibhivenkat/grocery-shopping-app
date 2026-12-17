@@ -22,7 +22,11 @@ inventory_bp.register_error_handler(KhataError, _khata_error)
 def _inventory_shape(d) -> dict:
     base = to_dict(d)
     base.setdefault("low_stock_threshold", 5)
-    base.setdefault("stock_quantity", 0)
+    if base.get("track_stock") is False or base.get("stock_quantity") is None:
+        base["track_stock"] = False
+        base["stock_quantity"] = None
+    else:
+        base["track_stock"] = True
     base.setdefault("is_available", True)
     return base
 
@@ -40,7 +44,12 @@ def list_inventory():
 @require_role("vendor")
 def update_stock(item_id):
     payload = _payload()
-    quantity = _stock(payload.get("quantity"))
+    if payload.get("track_stock") is False:
+        if payload.get("quantity") is not None:
+            raise KhataError("Cannot set quantity when track_stock is false")
+        quantity = None
+    else:
+        quantity = _stock(payload.get("quantity"))
     _update_atomic([(_identifier(item_id, "item_id"), quantity, payload.get("stock_unit"))])
     return jsonify({"ok": True})
 
@@ -58,9 +67,9 @@ def _update_atomic(items):
             acknowledge(snap.to_dict() or {}, unit)
         timestamp = now_iso()
         for ref, snap, (_, quantity, _) in zip(refs, snapshots, items):
-            available = quantity > 0 and (snap.to_dict() or {}).get("disabled_by_admin") is not True
-            tx.update(ref, {"stock_quantity": quantity, "is_available": available,
-                "last_restocked": timestamp, "updated_at": timestamp})
+            available = (True if quantity is None else quantity > 0) and (snap.to_dict() or {}).get("disabled_by_admin") is not True
+            tx.update(ref, {"stock_quantity": quantity, "track_stock": quantity is not None,
+                "is_available": available, "last_restocked": timestamp, "updated_at": timestamp})
     update(db().transaction())
 
 

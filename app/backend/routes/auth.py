@@ -620,14 +620,33 @@ def google_login():
 
     try:
         decoded = firebase_auth.verify_id_token(id_token, check_revoked=True)
-    except Exception:
-        return jsonify({"detail": "Invalid Google token"}), 401
+    except Exception as exc:
+        err_name = exc.__class__.__name__
+        log.warning("Google token verification failed: %s", err_name)
+        revoked_err = getattr(firebase_auth, "RevokedIdTokenError", None)
+        expired_err = getattr(firebase_auth, "ExpiredIdTokenError", None)
+        invalid_err = getattr(firebase_auth, "InvalidIdTokenError", None)
+        if revoked_err and isinstance(exc, revoked_err):
+            return jsonify({"detail": "Google session has been revoked; please sign in again"}), 401
+        if expired_err and isinstance(exc, expired_err):
+            return jsonify({"detail": "Google token has expired; please sign in again"}), 401
+        if invalid_err and isinstance(exc, invalid_err):
+            return jsonify({"detail": "Invalid Google token"}), 401
+        return jsonify({"detail": "Unable to verify Google token"}), 401
 
     email = (decoded.get("email") or "").strip().lower()
     if not email or decoded.get("email_verified") is not True:
         return jsonify({"detail": "A verified Google account email is required"}), 422
 
     snapshot = _find_user_by_email(email)
+    if snapshot is None and decoded.get("uid"):
+        fb_query = (
+            col(USERS)
+            .where(filter=FieldFilter("firebase_id", "==", decoded["uid"]))
+            .limit(1)
+            .stream()
+        )
+        snapshot = next(iter(fb_query), None)
     if snapshot is None:
         email = _registration_email(email)
         base_username = _registration_username(None, email)
