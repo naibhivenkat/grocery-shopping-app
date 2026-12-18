@@ -519,8 +519,18 @@ def update_order_status(order_id):
         current = aliases.get(order.get("status"), order.get("status"))
         if current == status:
             return None
-        if {"pending": "confirmed", "confirmed": "packed", "packed": "delivered"}.get(current) != status:
-            raise KhataError("Order status transition is not allowed", 409)
+        include_prereqs = payload.get("include_prerequisites") is True
+        if include_prereqs:
+            allowed_forward = {
+                "pending": {"confirmed", "packed", "delivered"},
+                "confirmed": {"packed", "delivered"},
+                "packed": {"delivered"},
+            }
+            if status not in allowed_forward.get(current, set()):
+                raise KhataError("Order status transition is not allowed", 409)
+        else:
+            if {"pending": "confirmed", "confirmed": "packed", "packed": "delivered"}.get(current) != status:
+                raise KhataError("Order status transition is not allowed", 409)
         if order.get("payment_method") in {"razorpay", "upi"} and order.get("payment_status") != "paid":
             raise KhataError("Online payment must be captured before fulfillment", 409)
         if status == "delivered":
@@ -551,8 +561,15 @@ def update_order_status(order_id):
         tx.update(ref, legacy_patch(order, changes))
         for batch_ref, batch_changes in cash_writes:
             tx.set(batch_ref, batch_changes, merge=True)
-        event = notification_data(order["customer_id"], "order_status", "Order status updated",
-            f"Your order is {status}.", order_id)
+        order_label = order.get("order_reference") or order_id
+        event = notification_data(
+            order["customer_id"],
+            "order_status",
+            "Order status updated",
+            f"Order {order_label} is {status}.",
+            order_id,
+            workspace_type="customer",
+        )
         tx.set(col(NOTIFICATIONS).document(), event)
         return event
     deliver_push(update(db().transaction()), lookup=doc)

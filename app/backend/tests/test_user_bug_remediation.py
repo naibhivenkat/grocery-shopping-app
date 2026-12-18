@@ -573,6 +573,51 @@ class UserBugRemediationBackendTests(unittest.TestCase):
         rv51 = self.client.post("/chat/rooms/r_ord1/messages", json={"text": "v-over"}, headers=self._headers("vend1", "vendor"))
         self.assertEqual(rv51.status_code, 429)
 
+    def test_req_a_vendor_multi_step_order_status_and_notifications(self):
+        self._seed(storage.USERS, "vend2", {"role": "vendor", "name": "Other Shop"})
+        for oid in ("ms1", "ms2", "ms3"):
+            self._seed(storage.CUSTOMER_ORDERS, oid, {
+                "customer_id": "cust1", "vendor_id": "vend1", "item_id": "idly1",
+                "order_reference": f"REF-{oid.upper()}", "quantity": 1, "total_price": 40.0,
+                "status": "pending", "payment_method": "cash", "payment_status": "pending",
+            })
+
+        # Unauthorized vendor rejected (403) + no notification
+        unauth = self.client.put("/vendors/orders/ms1/status", json={"status": "confirmed"}, headers=self._headers("vend2", "vendor"))
+        self.assertEqual(unauth.status_code, 403)
+
+        # Pending -> Packed in single call with include_prerequisites=True
+        r_pack = self.client.put("/vendors/orders/ms1/status", json={"status": "packed", "include_prerequisites": True}, headers=self._headers("vend1", "vendor"))
+        self.assertEqual(r_pack.status_code, 200)
+        self.assertEqual(storage.doc(storage.CUSTOMER_ORDERS, "ms1").get().to_dict()["status"], "packed")
+
+        # Invalid downgrade Packed -> Confirmed rejected (409)
+        bad_down = self.client.put("/vendors/orders/ms1/status", json={"status": "confirmed", "include_prerequisites": True}, headers=self._headers("vend1", "vendor"))
+        self.assertEqual(bad_down.status_code, 409)
+
+        # Pending -> Delivered in single call (cash marked paid)
+        r_deliv = self.client.put("/vendors/orders/ms2/status", json={"status": "delivered", "include_prerequisites": True}, headers=self._headers("vend1", "vendor"))
+        self.assertEqual(r_deliv.status_code, 200)
+        ms2 = storage.doc(storage.CUSTOMER_ORDERS, "ms2").get().to_dict()
+        self.assertEqual(ms2["status"], "delivered")
+        self.assertEqual(ms2["payment_status"], "paid")
+
+        # Duplicate Delivered submission -> 200 and no duplicate notification
+        r_dup = self.client.put("/vendors/orders/ms2/status", json={"status": "delivered", "include_prerequisites": True}, headers=self._headers("vend1", "vendor"))
+        self.assertEqual(r_dup.status_code, 200)
+
+        # Confirmed -> Delivered
+        self.assertEqual(self.client.put("/vendors/orders/ms3/status", json={"status": "confirmed", "include_prerequisites": True}, headers=self._headers("vend1", "vendor")).status_code, 200)
+        self.assertEqual(self.client.put("/vendors/orders/ms3/status", json={"status": "delivered", "include_prerequisites": True}, headers=self._headers("vend1", "vendor")).status_code, 200)
+
+        # Terminal Delivered cannot transition to Cancelled/Packed
+        self.assertEqual(self.client.put("/vendors/orders/ms2/status", json={"status": "packed"}, headers=self._headers("vend1", "vendor")).status_code, 409)
+
+        # Exactly 4 notifications created (ms1 packed, ms2 delivered, ms3 confirmed, ms3 delivered)
+        notifs = [s.to_dict() for s in storage.col(storage.NOTIFICATIONS).stream() if (s.to_dict() or {}).get("user_id") == "cust1"]
+        self.assertEqual(len(notifs), 4)
+        self.assertTrue(any("REF-MS2" in (n.get("body") or "") and "delivered" in (n.get("body") or "") for n in notifs))
+
 
 if __name__ == "__main__":
     unittest.main()
