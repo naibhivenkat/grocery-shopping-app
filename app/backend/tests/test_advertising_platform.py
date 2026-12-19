@@ -223,6 +223,106 @@ class AdvertisingPlatformTests(unittest.TestCase):
         good = self.create(destination_type='route', destination_value='/customer/promotions')
         self.assertEqual(good.status_code, 201)
 
+    def test_admin_shop_search_and_destination_existence(self):
+        self.store.data[(storage.USERS, 'shop_1')] = {
+            'role': 'vendor',
+            'shop_name': 'Sri Lakshmi Grocery',
+            'full_name': 'Ravi Kumar',
+            'phone': '9876543210',
+            'email': 'ravi@example.com',
+            'password_hash': 'secret_hash_must_not_leak',
+            'shop_address': 'Main Road, Sagar',
+            'shop_address_details': {
+                'area': 'Bazar Road',
+                'city': 'Sagar',
+                'district': 'Shivamogga',
+                'state': 'Karnataka',
+                'pincode': '577401',
+            },
+            'latitude': 14.1667,
+            'longitude': 75.0333,
+        }
+        self.store.data[(storage.USERS, 'shop_del')] = {
+            'role': 'vendor',
+            'shop_name': 'Deleted Shop',
+            'deleted_at': '2026-01-01T00:00:00+00:00',
+        }
+        # Unauthorized non-admin blocked
+        self.assertEqual(
+            self.request('GET', '/admin/advertisements/shops/search?q=lakshmi', user='customer1').status_code,
+            403,
+        )
+        # Search by shop name, owner name, phone, email, and shop ID
+        for query in ('lakshmi', 'ravi', '9876543210', 'ravi@example.com', 'shop_1'):
+            r = self.request('GET', f'/admin/advertisements/shops/search?q={query}', user='admin')
+            self.assertEqual(r.status_code, 200, msg=query)
+            self.assertEqual([item['shop_id'] for item in r.json], ['shop_1'], msg=query)
+            self.assertNotIn('password_hash', r.json[0])
+            self.assertEqual(r.json[0]['pincode'], '577401')
+            self.assertEqual(r.json[0]['latitude'], 14.1667)
+        # Empty search results
+        empty = self.request('GET', '/admin/advertisements/shops/search?q=no_such_shop', user='admin')
+        self.assertEqual(empty.status_code, 200)
+        self.assertEqual(empty.json, [])
+        # Invalid/deleted shop destination rejected on create
+        self.assertEqual(
+            self.create(destination_type='shop', destination_value='missing_shop').status_code,
+            422,
+        )
+        self.assertEqual(
+            self.create(destination_type='shop', destination_value='shop_del').status_code,
+            422,
+        )
+        self.assertEqual(
+            self.create(destination_type='shop', destination_value='customer1').status_code,
+            422,
+        )
+        self.assertEqual(
+            self.create(destination_type='shop', destination_value='shop_1').status_code,
+            201,
+        )
+
+    def test_pincode_lookup_validation_and_multiple_localities(self):
+        # Invalid format rejected
+        self.assertEqual(
+            self.request('GET', '/admin/advertisements/locations/pincode/123', user='admin').status_code,
+            422,
+        )
+        mock_payload = [{
+            'Status': 'Success',
+            'PostOffice': [
+                {'Name': 'Sagar Town', 'Block': 'Sagar', 'District': 'Shivamogga', 'State': 'Karnataka'},
+                {'Name': 'Sagar Bazar', 'Block': 'Sagar', 'District': 'Shivamogga', 'State': 'Karnataka'},
+            ],
+        }]
+        with patch.object(ads, '_fetch_pincode_json', return_value=mock_payload):
+            r = self.request('GET', '/admin/advertisements/locations/pincode/577401', user='admin')
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.json['pincode'], '577401')
+            self.assertFalse(r.json['has_coordinates'])
+            self.assertEqual(len(r.json['localities']), 2)
+            self.assertIsNone(r.json['localities'][0]['latitude'])
+            self.assertIsNone(r.json['localities'][0]['longitude'])
+        with patch.object(ads, '_fetch_pincode_json', side_effect=OSError('offline')):
+            self.assertEqual(
+                self.request('GET', '/admin/advertisements/locations/pincode/577401', user='admin').status_code,
+                503,
+            )
+
+    def test_list_advertisements_normalizes_legacy_image_url_key(self):
+        self.store.data[(ads.ADVERTISEMENTS, 'legacy_ad')] = {
+            'title': 'Legacy Ad',
+            'imageUrl': 'https://cdn.example.com/legacy.png',
+            'starts_at': self.content['starts_at'],
+            'ends_at': self.content['ends_at'],
+            'revision': 1,
+            'is_active': False,
+        }
+        r = self.request('GET', '/admin/advertisements', user='admin')
+        self.assertEqual(r.status_code, 200)
+        legacy = [a for a in r.json if a['uid'] == 'legacy_ad'][0]
+        self.assertEqual(legacy['image_url'], 'https://cdn.example.com/legacy.png')
+
 
 if __name__ == '__main__':
     unittest.main()

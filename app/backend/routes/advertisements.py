@@ -5,9 +5,12 @@ frequency belongs to the client; no customer identifiers or impressions persist.
 """
 from datetime import datetime, timedelta, timezone
 import hashlib
+import json
 import math
 import re
-from urllib.parse import urlsplit
+from urllib.error import URLError
+from urllib.parse import quote, urlsplit
+from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo
 
 from firebase_admin import firestore
@@ -637,11 +640,160 @@ def vendor_advertisement_analytics(advertisement_id):
     return jsonify(_analytics_payload(ad_id, data))
 
 
+_VENDOR_ROLES = {'vendor', 'shop_owner', 'seller', 'merchant'}
+_PINCODE_RE = re.compile(r'^[1-9][0-9]{5}$')
+
+
+def _shop_location_record(uid, data):
+    details = data.get('shop_address_details') if isinstance(data.get('shop_address_details'), dict) else {}
+    shop_name = (data.get('shop_name') or '').strip()
+    owner_name = (data.get('full_name') or data.get('name') or data.get('username') or shop_name or 'Vendor').strip()
+    city = (details.get('city') or data.get('shop_city') or data.get('city') or data.get('city_name') or data.get('city_id') or '').strip()
+    district = (details.get('district') or data.get('shop_district') or data.get('district') or '').strip()
+    state = (details.get('state') or data.get('shop_state') or data.get('state') or '').strip()
+    locality = (details.get('area') or data.get('locality') or data.get('area') or '').strip()
+    pincode = (details.get('pincode') or data.get('shop_postal_code') or data.get('postal_code') or data.get('pincode') or '').strip()
+    address = (data.get('shop_address') or data.get('address') or '').strip()
+    lat = data.get('latitude') if data.get('latitude') is not None else data.get('shop_latitude')
+    lng = data.get('longitude') if data.get('longitude') is not None else data.get('shop_longitude')
+    if isinstance(lat, bool) or not isinstance(lat, (int, float)) or not math.isfinite(float(lat)):
+        lat = None
+    if isinstance(lng, bool) or not isinstance(lng, (int, float)) or not math.isfinite(float(lng)):
+        lng = None
+    return {
+        'shop_id': uid,
+        'uid': uid,
+        'shop_name': shop_name or owner_name,
+        'owner_name': owner_name,
+        'phone': (data.get('phone') or '').strip(),
+        'email': (data.get('email') or '').strip(),
+        'shop_address': address,
+        'locality': locality,
+        'city': city,
+        'district': district,
+        'state': state,
+        'pincode': pincode,
+        'latitude': float(lat) if lat is not None else None,
+        'longitude': float(lng) if lng is not None else None,
+        'is_suspended': bool(data.get('is_suspended', False)),
+    }
+
+
+def _validate_shop_destination(dest_type, dest_value, tx=None):
+    if dest_type != 'shop' or not dest_value:
+        return
+    snap = doc(USERS, dest_value).get(transaction=tx) if tx is not None else doc(USERS, dest_value).get()
+    if not snap.exists:
+        raise KhataError('Selected shop does not exist', 422)
+    data = snap.to_dict() or {}
+    if data.get('deleted_at'):
+        raise KhataError('Selected shop is no longer available', 422)
+    role = str(data.get('role') or data.get('suspended_role') or '').strip().lower()
+    if role not in _VENDOR_ROLES:
+        raise KhataError('Selected destination is not a valid shop', 422)
+
+
+def _fetch_pincode_json(pincode):
+    url = f'https://api.postalpincode.in/pincode/{quote(pincode, safe="")}'
+    req = Request(url, headers={'User-Agent': 'AllLocalAdmin/1.0', 'Accept': 'application/json'})
+    with urlopen(req, timeout=5) as resp:
+        return json.loads(resp.read().decode('utf-8'))
+
+
+@advertisements_bp.get('/admin/advertisements/shops/search')
+@require_role('admin', 'super_admin')
+def search_shops_for_advertisement():
+    q = (request.args.get('q') or request.args.get('search') or '').strip().lower()
+    try:
+        limit = int(request.args.get('limit') or 10)
+    except ValueError:
+        raise KhataError('limit must be an integer between 1 and 20', 422)
+    limit = max(1, min(limit, 20))
+    matches = []
+    for snap in col(USERS).stream():
+        data = snap.to_dict() or {}
+        if data.get('deleted_at'):
+            continue
+        role = str(data.get('role') or data.get('suspended_role') or '').strip().lower()
+        if role not in _VENDOR_ROLES:
+            continue
+        uid = snap.id
+        rec = _shop_location_record(uid, data)
+        if q:
+            haystack = ' '.join([
+                rec['shop_name'],
+                rec['owner_name'],
+                rec['phone'],
+                rec['email'],
+                uid,
+            ]).lower()
+            if q not in haystack:
+                continue
+        matches.append(rec)
+    matches.sort(key=lambda r: (r['is_suspended'], r['shop_name'].lower(), r['uid']))
+    return jsonify(matches[:limit])
+
+
+@advertisements_bp.get('/admin/advertisements/locations/pincode/<pincode>')
+@require_role('admin', 'super_admin')
+def lookup_pincode_location(pincode):
+    clean = (pincode or '').strip()
+    if not _PINCODE_RE.match(clean):
+        raise KhataError('Enter a valid 6-digit Indian PIN code', 422)
+    try:
+        raw = _fetch_pincode_json(clean)
+    except (URLError, TimeoutError, OSError, ValueError):
+        raise KhataError('Location lookup service is temporarily unavailable', 503)
+    if not isinstance(raw, list) or not raw or not isinstance(raw[0], dict):
+        raise KhataError('PIN code not found', 404)
+    entry = raw[0]
+    if entry.get('Status') != 'Success' or not isinstance(entry.get('PostOffice'), list) or not entry['PostOffice']:
+        raise KhataError('No locations found for this PIN code', 404)
+    localities = []
+    seen = set()
+    for po in entry['PostOffice']:
+        if not isinstance(po, dict):
+            continue
+        loc_name = str(po.get('Name') or '').strip()
+        city = str(po.get('Block') or po.get('Division') or po.get('District') or '').strip()
+        district = str(po.get('District') or '').strip()
+        state = str(po.get('State') or '').strip()
+        key = (loc_name.lower(), city.lower(), district.lower(), state.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        localities.append({
+            'locality': loc_name,
+            'city': city,
+            'district': district,
+            'state': state,
+            'pincode': clean,
+            # Official India Post API does not supply verified GPS coordinates.
+            'latitude': None,
+            'longitude': None,
+        })
+    if not localities:
+        raise KhataError('No locations found for this PIN code', 404)
+    return jsonify({
+        'pincode': clean,
+        'localities': localities,
+        'source': 'india_post',
+        'has_coordinates': False,
+    })
+
+
 @advertisements_bp.get('/admin/advertisements')
 @require_role('admin', 'super_admin')
 def list_advertisements():
-    values = [to_dict(snapshot) for snapshot in col(ADVERTISEMENTS).stream()
-              if not (snapshot.to_dict() or {}).get('deleted_at')]
+    values = []
+    for snapshot in col(ADVERTISEMENTS).stream():
+        raw = snapshot.to_dict() or {}
+        if raw.get('deleted_at'):
+            continue
+        item = to_dict(snapshot)
+        if not item.get('image_url') and isinstance(raw.get('imageUrl'), str) and raw['imageUrl'].strip():
+            item['image_url'] = raw['imageUrl'].strip()
+        values.append(item)
     values.sort(key=lambda value: (value.get('updated_at') or '', value['uid']), reverse=True)
     return jsonify(values)
 
@@ -704,6 +856,7 @@ def create_advertisement():
     if set(payload) - FIELDS:
         raise KhataError('Unsupported advertisement fields')
     content = _content(payload)
+    _validate_shop_destination(content.get('destination_type'), content.get('destination_value'))
     if idem_key:
         det_id = 'ad_' + hashlib.sha256(f'{g.user_id}:{idem_key}'.encode('utf-8')).hexdigest()[:24]
         ref = doc(ADVERTISEMENTS, det_id)
@@ -775,6 +928,7 @@ def update_advertisement(advertisement_id):
         if data.get('revision') != revision:
             raise KhataError('Advertisement changed; review the latest revision', 409)
         content = _content({**data, **{key: value for key, value in payload.items() if key in FIELDS}})
+        _validate_shop_destination(content.get('destination_type'), content.get('destination_value'), tx=tx)
         timestamp = now_iso()
         changes = {**content, 'revision': revision + 1, 'updated_at': timestamp, 'updated_by': g.user_id}
         tx.update(ref, changes)
