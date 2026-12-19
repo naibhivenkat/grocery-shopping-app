@@ -3,8 +3,12 @@
 The authenticated feed returns one scheduled advertisement. Session display
 frequency belongs to the client; no customer identifiers or impressions persist.
 """
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
+import math
+import re
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 from firebase_admin import firestore
 from flask import Blueprint, g, jsonify, request
@@ -14,7 +18,7 @@ from auth_utils import require_role
 from db import AUDIT_LOGS, NOTIFICATIONS, USERS, col, db, doc, now_iso, to_dict
 from notification_delivery import deliver_push, notification_data
 from routes.khata import KhataError, _khata_error, _payload
-from routes.promotions import PromotionError, _date, _id, _image, _text
+from routes.promotions import PROMOTIONS, PromotionError, _date, _id, _image, _text
 
 advertisements_bp = Blueprint('advertisements', __name__)
 advertisements_bp.register_error_handler(KhataError, _khata_error)
@@ -22,17 +26,44 @@ advertisements_bp.register_error_handler(PromotionError, lambda error: (jsonify(
 ADVERTISEMENTS = 'advertisements'
 ADVERTISEMENT_EVENTS = 'advertisement_events'
 ADVERTISEMENT_USER_STATE = 'advertisement_user_state'
+ADVERTISEMENT_REACH = 'advertisement_reach'
+ADVERTISEMENT_USAGE_LEDGER = 'advertisement_usage_ledger'
+_IST = ZoneInfo('Asia/Kolkata')
+
 FIELDS = {
     'title', 'body', 'image_url', 'starts_at', 'ends_at', 'is_active', 'priority',
     'target_audience', 'placement', 'hourly_cap', 'daily_cap', 'is_paused',
+    'ad_type', 'cta_label', 'destination_type', 'destination_value',
+    'vendor_id', 'shop_id', 'linked_promotion_id',
+    'target_state', 'target_district', 'target_city', 'target_locality', 'target_pincode',
+    'target_lat', 'target_lng', 'target_radius_km',
+    'minute_cap', 'total_impression_cap', 'per_user_cap',
+    'dismiss_cooldown_minutes', 'popup_countdown_seconds',
+    'budget_total_paise', 'budget_daily_paise',
+    'cost_per_impression_paise', 'cost_per_reach_paise', 'cost_per_click_paise',
+    'negotiated_price_paise', 'distance_pricing_rules',
 }
 PUBLIC_FIELDS = {
     'uid', 'title', 'body', 'image_url', 'starts_at', 'ends_at', 'priority', 'revision',
     'target_audience', 'placement', 'hourly_cap', 'daily_cap', 'is_paused',
-    'creator_role', 'approval_status',
+    'creator_role', 'creator_id', 'approval_status',
+    'ad_type', 'cta_label', 'destination_type', 'destination_value',
+    'vendor_id', 'shop_id', 'linked_promotion_id',
+    'target_state', 'target_district', 'target_city', 'target_locality', 'target_pincode',
+    'target_radius_km', 'popup_countdown_seconds', 'dismiss_cooldown_minutes',
+    'minute_cap', 'total_impression_cap', 'per_user_cap',
 }
 _AUDIENCES = {'customer', 'vendor', 'all'}
-_PLACEMENTS = {'home_popup', 'home_banner'}
+_PLACEMENTS = {'home_popup', 'home_banner', 'scrolling_banner', 'banner_carousel'}
+_AD_TYPES = {'greeting', 'announcement', 'shop', 'product', 'area', 'festival', 'promotional'}
+_DEST_TYPES = {'none', 'shop', 'product', 'promotion', 'route', 'external_url'}
+_ALLOWED_ROUTES = {
+    '/customer/home', '/customer/promotions', '/customer/advertisements',
+    '/customer/favorites', '/owner/home', '/owner/promotions', '/owner/advertisements',
+}
+_BLOCKED_PAGE_PATTERNS = re.compile(
+    r'(/search/|/tag/|/discover/|/explore/|\.html?(\?|$)|\.php(\?|$)|\.aspx(\?|$))', re.IGNORECASE
+)
 
 
 def _admin(tx):
@@ -40,6 +71,47 @@ def _admin(tx):
     account = snapshot.to_dict() or {}
     if not snapshot.exists or account.get('is_suspended') or account.get('role') not in {'admin', 'super_admin'}:
         raise KhataError('Current administrator permissions required', 403)
+
+
+def _validate_ad_image_url(raw_url):
+    image = _image(raw_url)
+    if image is None:
+        raise KhataError('An advertisement image is required')
+    parsed = urlsplit(image)
+    path = parsed.path or ''
+    if _BLOCKED_PAGE_PATTERNS.search(path):
+        raise KhataError('image_url must point directly to a JPEG, PNG, or WebP image file (not a web search or HTML page)')
+    return image
+
+
+def _opt_int(payload, field, minimum, maximum):
+    val = payload.get(field)
+    if val is None or val == '':
+        return None
+    if type(val) is not int or not minimum <= val <= maximum:
+        raise KhataError(f'{field} must be an integer between {minimum} and {maximum}')
+    return val
+
+
+def _opt_float(payload, field, minimum, maximum):
+    val = payload.get(field)
+    if val is None or val == '':
+        return None
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise KhataError(f'{field} must be a number between {minimum} and {maximum}')
+    fval = float(val)
+    if not math.isfinite(fval) or not minimum <= fval <= maximum:
+        raise KhataError(f'{field} must be a finite number between {minimum} and {maximum}')
+    return fval
+
+
+def _haversine_km(lat1, lon1, lat2, lon2):
+    r = 6371.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return r * 2 * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1 - a)))
 
 
 def _content(payload):
@@ -53,24 +125,55 @@ def _content(payload):
         raise KhataError('is_active must be true or false')
     if type(priority) is not int or not 0 <= priority <= 1000:
         raise KhataError('priority must be an integer from 0 to 1000')
-    image = _image(payload.get('image_url'))
-    if image is None:
-        raise KhataError('An advertisement image is required')
+    image = _validate_ad_image_url(payload.get('image_url'))
     audience = (payload.get('target_audience') or 'customer').strip().lower()
     if audience not in _AUDIENCES:
         raise KhataError('target_audience must be customer, vendor, or all')
     placement = (payload.get('placement') or 'home_popup').strip().lower()
     if placement not in _PLACEMENTS:
-        raise KhataError('placement must be home_popup or home_banner')
-    hourly_cap = payload.get('hourly_cap')
-    if hourly_cap is not None and (type(hourly_cap) is not int or not 1 <= hourly_cap <= 1000):
-        raise KhataError('hourly_cap must be an integer between 1 and 1000')
-    daily_cap = payload.get('daily_cap')
-    if daily_cap is not None and (type(daily_cap) is not int or not 1 <= daily_cap <= 10000):
-        raise KhataError('daily_cap must be an integer between 1 and 10000')
+        raise KhataError('placement must be home_popup, home_banner, scrolling_banner, or banner_carousel')
+    ad_type = (payload.get('ad_type') or 'announcement').strip().lower()
+    if ad_type not in _AD_TYPES:
+        raise KhataError('Unsupported ad_type')
+    dest_type = (payload.get('destination_type') or 'none').strip().lower()
+    if dest_type not in _DEST_TYPES:
+        raise KhataError('Unsupported destination_type')
+    dest_value = _text(payload.get('destination_value'), 'destination_value', 2048) if payload.get('destination_value') else None
+    if dest_type == 'external_url' and dest_value:
+        _image(dest_value)
+    elif dest_type == 'route' and dest_value:
+        if dest_value not in _ALLOWED_ROUTES:
+            raise KhataError('destination_value route is not permitted')
+    elif dest_type in {'shop', 'product', 'promotion'} and dest_value:
+        _id(dest_value, 'destination_value')
+
+    cta_label = _text(payload.get('cta_label'), 'cta_label', 40) if payload.get('cta_label') else None
+    vendor_id = _id(payload['vendor_id'], 'vendor_id') if payload.get('vendor_id') else None
+    shop_id = _id(payload['shop_id'], 'shop_id') if payload.get('shop_id') else vendor_id
+    linked_promotion_id = _id(payload['linked_promotion_id'], 'linked_promotion_id') if payload.get('linked_promotion_id') else None
+
+    target_lat = _opt_float(payload, 'target_lat', -90.0, 90.0)
+    target_lng = _opt_float(payload, 'target_lng', -180.0, 180.0)
+    target_radius_km = _opt_float(payload, 'target_radius_km', 0.1, 200.0)
+
     is_paused = payload.get('is_paused', False)
     if type(is_paused) is not bool:
         raise KhataError('is_paused must be true or false')
+    countdown = payload.get('popup_countdown_seconds', 3)
+    if type(countdown) is not int or not 0 <= countdown <= 15:
+        raise KhataError('popup_countdown_seconds must be an integer between 0 and 15')
+
+    rules_raw = payload.get('distance_pricing_rules')
+    distance_pricing_rules = None
+    if rules_raw is not None:
+        if not isinstance(rules_raw, dict):
+            raise KhataError('distance_pricing_rules must be an object')
+        distance_pricing_rules = {}
+        for k, v in rules_raw.items():
+            if type(v) is not int or v < 0:
+                raise KhataError('distance_pricing_rules values must be non-negative integer paise')
+            distance_pricing_rules[str(k)] = v
+
     return {
         'title': _text(payload.get('title'), 'title', 100, required=True),
         'body': _text(payload.get('body'), 'body', 1000),
@@ -81,8 +184,35 @@ def _content(payload):
         'priority': priority,
         'target_audience': audience,
         'placement': placement,
-        'hourly_cap': hourly_cap,
-        'daily_cap': daily_cap,
+        'ad_type': ad_type,
+        'cta_label': cta_label,
+        'destination_type': dest_type,
+        'destination_value': dest_value,
+        'vendor_id': vendor_id,
+        'shop_id': shop_id,
+        'linked_promotion_id': linked_promotion_id,
+        'target_state': _text(payload.get('target_state'), 'target_state', 80) if payload.get('target_state') else None,
+        'target_district': _text(payload.get('target_district'), 'target_district', 80) if payload.get('target_district') else None,
+        'target_city': _text(payload.get('target_city'), 'target_city', 80) if payload.get('target_city') else None,
+        'target_locality': _text(payload.get('target_locality'), 'target_locality', 120) if payload.get('target_locality') else None,
+        'target_pincode': _text(payload.get('target_pincode'), 'target_pincode', 12) if payload.get('target_pincode') else None,
+        'target_lat': target_lat,
+        'target_lng': target_lng,
+        'target_radius_km': target_radius_km,
+        'minute_cap': _opt_int(payload, 'minute_cap', 1, 100),
+        'hourly_cap': _opt_int(payload, 'hourly_cap', 1, 1000),
+        'daily_cap': _opt_int(payload, 'daily_cap', 1, 10000),
+        'total_impression_cap': _opt_int(payload, 'total_impression_cap', 1, 10_000_000),
+        'per_user_cap': _opt_int(payload, 'per_user_cap', 1, 10000),
+        'dismiss_cooldown_minutes': _opt_int(payload, 'dismiss_cooldown_minutes', 0, 43200) or 0,
+        'popup_countdown_seconds': countdown,
+        'budget_total_paise': _opt_int(payload, 'budget_total_paise', 0, 1_000_000_000),
+        'budget_daily_paise': _opt_int(payload, 'budget_daily_paise', 0, 1_000_000_000),
+        'cost_per_impression_paise': _opt_int(payload, 'cost_per_impression_paise', 0, 1_000_000) or 0,
+        'cost_per_reach_paise': _opt_int(payload, 'cost_per_reach_paise', 0, 1_000_000) or 0,
+        'cost_per_click_paise': _opt_int(payload, 'cost_per_click_paise', 0, 1_000_000) or 0,
+        'negotiated_price_paise': _opt_int(payload, 'negotiated_price_paise', 0, 1_000_000_000),
+        'distance_pricing_rules': distance_pricing_rules,
         'is_paused': is_paused,
     }
 
@@ -103,23 +233,80 @@ def _resolve_audience():
 
 
 def _buckets(now):
-    return now.strftime('%Y-%m-%dT%H'), now.strftime('%Y-%m-%d')
+    ist = now.astimezone(_IST)
+    return ist.strftime('%Y-%m-%dT%H:%M'), ist.strftime('%Y-%m-%dT%H'), ist.strftime('%Y-%m-%d')
 
 
-@advertisements_bp.get('/advertisements/active')
-@require_role('customer', 'vendor', 'service')
-def active_advertisement():
-    now = datetime.now(timezone.utc)
-    audience = _resolve_audience()
-    hour_bucket, day_bucket = _buckets(now)
-    state_snap = doc(ADVERTISEMENT_USER_STATE, f'{g.user_id}__{audience}').get()
-    state = state_snap.to_dict() or {} if state_snap.exists else {}
-    hour_counts = state.get('hour_counts') if state.get('hour_bucket') == hour_bucket else {}
-    day_counts = state.get('day_counts') if state.get('day_bucket') == day_bucket else {}
+def _matches_location(ad_value, *, state=None, district=None, city=None, locality=None, pincode=None, lat=None, lng=None):
+    for key, given in (
+        ('target_state', state),
+        ('target_district', district),
+        ('target_city', city),
+        ('target_locality', locality),
+        ('target_pincode', pincode),
+    ):
+        required = (ad_value.get(key) or '').strip().lower()
+        if required:
+            if not given or given.strip().lower() != required:
+                return False
+    radius = ad_value.get('target_radius_km')
+    t_lat, t_lng = ad_value.get('target_lat'), ad_value.get('target_lng')
+    if radius is not None and t_lat is not None and t_lng is not None:
+        if lat is None or lng is None:
+            return False
+        if _haversine_km(t_lat, t_lng, lat, lng) > float(radius):
+            return False
+    return True
+
+
+def _parse_req_location():
+    def _q(name):
+        return (request.args.get(name) or '').strip() or None
+    lat = lng = None
+    try:
+        if request.args.get('lat') not in (None, ''):
+            lat = float(request.args.get('lat'))
+        if request.args.get('lng') not in (None, ''):
+            lng = float(request.args.get('lng'))
+    except ValueError:
+        lat = lng = None
+    return {
+        'state': _q('state'),
+        'district': _q('district'),
+        'city': _q('city'),
+        'locality': _q('locality'),
+        'pincode': _q('pincode'),
+        'lat': lat,
+        'lng': lng,
+    }
+
+
+def _budget_available(raw, day_bucket, extra_paise=0):
+    total_budget = raw.get('budget_total_paise')
+    spent_total = int(raw.get('spent_total_paise') or 0)
+    if isinstance(total_budget, int) and total_budget > 0 and spent_total + extra_paise > total_budget:
+        return False
+    daily_budget = raw.get('budget_daily_paise')
+    spent_daily = int(raw.get('spent_daily_paise') or 0) if raw.get('spent_day_bucket') == day_bucket else 0
+    if isinstance(daily_budget, int) and daily_budget > 0 and spent_daily + extra_paise > daily_budget:
+        return False
+    return True
+
+
+def _eligible_ads(now, audience, placement=None, location=None, state=None):
+    minute_bucket, hour_bucket, day_bucket = _buckets(now)
+    minute_counts = (state or {}).get('minute_counts') if (state or {}).get('minute_bucket') == minute_bucket else {}
+    hour_counts = (state or {}).get('hour_counts') if (state or {}).get('hour_bucket') == hour_bucket else {}
+    day_counts = (state or {}).get('day_counts') if (state or {}).get('day_bucket') == day_bucket else {}
+    user_counts = (state or {}).get('user_counts') or {}
+    dismissed_until = (state or {}).get('dismissed_until') or {}
+    minute_counts = minute_counts if isinstance(minute_counts, dict) else {}
     hour_counts = hour_counts if isinstance(hour_counts, dict) else {}
     day_counts = day_counts if isinstance(day_counts, dict) else {}
-    last_ad_id = state.get('last_ad_id')
+    user_counts = user_counts if isinstance(user_counts, dict) else {}
+    dismissed_until = dismissed_until if isinstance(dismissed_until, dict) else {}
 
+    loc = location or {}
     candidates = []
     for snapshot in col(ADVERTISEMENTS).stream():
         data = to_dict(snapshot)
@@ -129,8 +316,6 @@ def active_advertisement():
         if approval is not None and approval != 'approved':
             continue
         try:
-            # Validate persisted data too: malformed legacy/admin records never
-            # become a broken popup or an unsafe image URL in the active feed.
             value = _content(data)
             if not _date(value['starts_at'], 'starts_at') <= now < _date(value['ends_at'], 'ends_at'):
                 continue
@@ -140,25 +325,74 @@ def active_advertisement():
             continue
         if value['target_audience'] not in {'all', audience}:
             continue
-        h_cap = value.get('hourly_cap')
-        d_cap = value.get('daily_cap')
-        if h_cap is not None and int(hour_counts.get(snapshot.id) or 0) >= h_cap:
+        if placement and value['placement'] != placement:
             continue
-        if d_cap is not None and int(day_counts.get(snapshot.id) or 0) >= d_cap:
+        if not _matches_location(value, **loc):
             continue
+        if not _budget_available(data, day_bucket):
+            continue
+        t_cap = value.get('total_impression_cap')
+        if t_cap is not None and int(data.get('impression_count') or 0) >= t_cap:
+            continue
+        if state is not None:
+            m_cap = value.get('minute_cap')
+            h_cap = value.get('hourly_cap')
+            d_cap = value.get('daily_cap')
+            u_cap = value.get('per_user_cap')
+            if m_cap is not None and int(minute_counts.get(snapshot.id) or 0) >= m_cap:
+                continue
+            if h_cap is not None and int(hour_counts.get(snapshot.id) or 0) >= h_cap:
+                continue
+            if d_cap is not None and int(day_counts.get(snapshot.id) or 0) >= d_cap:
+                continue
+            if u_cap is not None and int(user_counts.get(snapshot.id) or 0) >= u_cap:
+                continue
+            du = dismissed_until.get(snapshot.id)
+            if du:
+                try:
+                    if datetime.fromisoformat(str(du).replace('Z', '+00:00')) > now:
+                        continue
+                except ValueError:
+                    pass
         merged = {**data, **value}
         creator_rank = 1 if merged.get('creator_role') == 'vendor' else 0
         candidates.append((creator_rank, -value['priority'], snapshot.id, {key: merged.get(key) for key in PUBLIC_FIELDS}))
     candidates.sort(key=lambda item: (item[0], item[1], item[2]))
-    if not candidates:
+    return [item[3] for item in candidates]
+
+
+@advertisements_bp.get('/advertisements/active')
+@require_role('customer', 'vendor', 'service')
+def active_advertisement():
+    now = datetime.now(timezone.utc)
+    audience = _resolve_audience()
+    placement = (request.args.get('placement') or '').strip().lower() or None
+    state_snap = doc(ADVERTISEMENT_USER_STATE, f'{g.user_id}__{audience}').get()
+    state = state_snap.to_dict() or {} if state_snap.exists else {}
+    ordered = _eligible_ads(now, audience, placement=placement, location=_parse_req_location(), state=state)
+    if not ordered:
         return jsonify(None)
-    ordered = [item[3] for item in candidates]
-    if last_ad_id and len(ordered) > 1:
-        ids = [ad['uid'] for ad in ordered]
-        if last_ad_id in ids:
-            idx = ids.index(last_ad_id)
-            return jsonify(ordered[(idx + 1) % len(ordered)])
+    completed = set(state.get('completed_ad_ids') or [])
+    last_ad_id = state.get('last_ad_id')
+    remaining = [ad for ad in ordered if ad['uid'] not in completed]
+    if remaining:
+        return jsonify(remaining[0])
+    # All eligible ads in current cycle completed -> start next cycle cleanly
+    if last_ad_id and len(ordered) > 1 and ordered[0]['uid'] == last_ad_id:
+        return jsonify(ordered[1])
     return jsonify(ordered[0])
+
+
+@advertisements_bp.get('/advertisements/feed')
+@require_role('customer', 'vendor', 'service')
+def advertisement_feed():
+    now = datetime.now(timezone.utc)
+    audience = _resolve_audience()
+    placement = (request.args.get('placement') or '').strip().lower() or None
+    if placement and placement not in _PLACEMENTS:
+        raise KhataError('Invalid placement')
+    ordered = _eligible_ads(now, audience, placement=placement, location=_parse_req_location(), state=None)
+    return jsonify(ordered)
 
 
 @advertisements_bp.post('/advertisements/<advertisement_id>/events')
@@ -166,20 +400,23 @@ def active_advertisement():
 def record_advertisement_event(advertisement_id):
     payload = _payload()
     event_type = (payload.get('event') or '').strip().lower()
-    if event_type not in {'displayed', 'clicked', 'dismissed'}:
-        raise KhataError('event must be displayed, clicked, or dismissed')
+    if event_type not in {'displayed', 'clicked', 'dismissed', 'listing_view'}:
+        raise KhataError('event must be displayed, clicked, dismissed, or listing_view')
     idem_key = (request.headers.get('Idempotency-Key') or payload.get('idempotency_key') or '').strip()
     if not idem_key or len(idem_key) > 200:
         raise KhataError('idempotency_key is required')
     ad_id = _id(advertisement_id, 'advertisement_id')
     ws = (payload.get('workspace') or '').strip().lower()
     audience = ws if ws in {'customer', 'vendor'} else ('vendor' if getattr(g, 'user_role', '') == 'vendor' else 'customer')
+    area_label = _text(payload.get('area'), 'area', 80) if payload.get('area') else None
     ev_hash = hashlib.sha256(f'{g.user_id}:{ad_id}:{idem_key}'.encode('utf-8')).hexdigest()[:32]
     ev_ref = doc(ADVERTISEMENT_EVENTS, f'adev_{ev_hash}')
     ad_ref = doc(ADVERTISEMENTS, ad_id)
     state_ref = doc(ADVERTISEMENT_USER_STATE, f'{g.user_id}__{audience}')
+    reach_ref = doc(ADVERTISEMENT_REACH, f'{ad_id}__{g.user_id}')
+    ledger_ref = col(ADVERTISEMENT_USAGE_LEDGER).document()
     now = datetime.now(timezone.utc)
-    hour_bucket, day_bucket = _buckets(now)
+    minute_bucket, hour_bucket, day_bucket = _buckets(now)
     ts = now.isoformat()
 
     @firestore.transactional
@@ -195,35 +432,136 @@ def record_advertisement_event(advertisement_id):
             return {'recorded': True, 'idempotent_replay': True, 'event': event_type, 'advertisement_id': ad_id}, 200
         ad = ad_snap.to_dict() or {}
         if event_type == 'displayed':
+            if ad.get('is_active') is not True or ad.get('is_paused') is True:
+                raise KhataError('Advertisement is no longer active', 409)
+            approval = ad.get('approval_status')
+            if approval is not None and approval != 'approved':
+                raise KhataError('Advertisement is not approved', 409)
             state_snap = state_ref.get(transaction=tx)
             state = state_snap.to_dict() or {} if state_snap.exists else {}
+            reach_snap = reach_ref.get(transaction=tx)
+            is_new_reach = not reach_snap.exists
+
+            m_counts = dict(state.get('minute_counts') or {}) if state.get('minute_bucket') == minute_bucket else {}
             h_counts = dict(state.get('hour_counts') or {}) if state.get('hour_bucket') == hour_bucket else {}
             d_counts = dict(state.get('day_counts') or {}) if state.get('day_bucket') == day_bucket else {}
+            u_counts = dict(state.get('user_counts') or {})
+            completed = list(state.get('completed_ad_ids') or [])
+            cycle_id = int(state.get('cycle_id') or 1)
+
+            m_val = int(m_counts.get(ad_id) or 0)
             h_val = int(h_counts.get(ad_id) or 0)
             d_val = int(d_counts.get(ad_id) or 0)
-            h_cap = ad.get('hourly_cap')
-            d_cap = ad.get('daily_cap')
-            if isinstance(h_cap, int) and h_val >= h_cap:
+            u_val = int(u_counts.get(ad_id) or 0)
+            imp_val = int(ad.get('impression_count') or 0)
+
+            if isinstance(ad.get('minute_cap'), int) and m_val >= ad['minute_cap']:
+                raise KhataError('Advertisement per-minute frequency cap reached', 429)
+            if isinstance(ad.get('hourly_cap'), int) and h_val >= ad['hourly_cap']:
                 raise KhataError('Advertisement hourly frequency cap reached', 429)
-            if isinstance(d_cap, int) and d_val >= d_cap:
+            if isinstance(ad.get('daily_cap'), int) and d_val >= ad['daily_cap']:
                 raise KhataError('Advertisement daily frequency cap reached', 429)
+            if isinstance(ad.get('per_user_cap'), int) and u_val >= ad['per_user_cap']:
+                raise KhataError('Advertisement per-user cap reached', 429)
+            if isinstance(ad.get('total_impression_cap'), int) and imp_val >= ad['total_impression_cap']:
+                raise KhataError('Advertisement total impression cap reached', 429)
+
+            est_cost = int(ad.get('cost_per_impression_paise') or 0) + (
+                int(ad.get('cost_per_reach_paise') or 0) if is_new_reach else 0
+            )
+            if not _budget_available(ad, day_bucket, est_cost):
+                raise KhataError('Advertisement budget exhausted', 429)
+
+            m_counts[ad_id] = m_val + 1
             h_counts[ad_id] = h_val + 1
             d_counts[ad_id] = d_val + 1
+            u_counts[ad_id] = u_val + 1
+            if ad_id in completed:
+                cycle_id += 1
+                completed = [ad_id]
+            else:
+                completed.append(ad_id)
+
             tx.set(state_ref, {
+                **state,
                 'user_id': g.user_id,
                 'audience': audience,
+                'cycle_id': cycle_id,
+                'completed_ad_ids': completed,
                 'last_ad_id': ad_id,
+                'last_popup_displayed_at': ts,
+                'minute_bucket': minute_bucket,
+                'minute_counts': m_counts,
                 'hour_bucket': hour_bucket,
                 'hour_counts': h_counts,
                 'day_bucket': day_bucket,
                 'day_counts': d_counts,
+                'user_counts': u_counts,
                 'updated_at': ts,
             })
-            tx.update(ad_ref, {'impression_count': int(ad.get('impression_count') or 0) + 1, 'updated_at': ts})
+            if is_new_reach:
+                tx.set(reach_ref, {'advertisement_id': ad_id, 'user_id': g.user_id, 'audience': audience, 'first_seen_at': ts})
+            placement_counts = dict(ad.get('placement_counts') or {})
+            p_key = ad.get('placement') or 'home_popup'
+            placement_counts[p_key] = int(placement_counts.get(p_key) or 0) + 1
+            area_counts = dict(ad.get('area_counts') or {})
+            if area_label:
+                area_counts[area_label] = int(area_counts.get(area_label) or 0) + 1
+            spent_total = int(ad.get('spent_total_paise') or 0) + est_cost
+            spent_daily = (int(ad.get('spent_daily_paise') or 0) if ad.get('spent_day_bucket') == day_bucket else 0) + est_cost
+            ad_updates = {
+                'impression_count': imp_val + 1,
+                'unique_reach_count': int(ad.get('unique_reach_count') or 0) + (1 if is_new_reach else 0),
+                'customer_reach_count': int(ad.get('customer_reach_count') or 0) + (1 if is_new_reach and audience == 'customer' else 0),
+                'vendor_reach_count': int(ad.get('vendor_reach_count') or 0) + (1 if is_new_reach and audience == 'vendor' else 0),
+                'placement_counts': placement_counts,
+                'area_counts': area_counts,
+                'spent_total_paise': spent_total,
+                'spent_daily_paise': spent_daily,
+                'spent_day_bucket': day_bucket,
+                'updated_at': ts,
+            }
+            tx.update(ad_ref, ad_updates)
+            if est_cost > 0:
+                tx.set(ledger_ref, {
+                    'advertisement_id': ad_id,
+                    'event': 'displayed',
+                    'estimated_cost_paise': est_cost,
+                    'is_estimate': True,
+                    'day_bucket': day_bucket,
+                    'created_at': ts,
+                })
         elif event_type == 'clicked':
-            tx.update(ad_ref, {'click_count': int(ad.get('click_count') or 0) + 1, 'updated_at': ts})
+            est_cost = int(ad.get('cost_per_click_paise') or 0)
+            spent_total = int(ad.get('spent_total_paise') or 0) + est_cost
+            spent_daily = (int(ad.get('spent_daily_paise') or 0) if ad.get('spent_day_bucket') == day_bucket else 0) + est_cost
+            tx.update(ad_ref, {
+                'click_count': int(ad.get('click_count') or 0) + 1,
+                'spent_total_paise': spent_total,
+                'spent_daily_paise': spent_daily,
+                'spent_day_bucket': day_bucket,
+                'updated_at': ts,
+            })
+            if est_cost > 0:
+                tx.set(ledger_ref, {
+                    'advertisement_id': ad_id,
+                    'event': 'clicked',
+                    'estimated_cost_paise': est_cost,
+                    'is_estimate': True,
+                    'day_bucket': day_bucket,
+                    'created_at': ts,
+                })
         elif event_type == 'dismissed':
+            state_snap = state_ref.get(transaction=tx)
+            state = state_snap.to_dict() or {} if state_snap.exists else {}
+            cooldown_mins = int(ad.get('dismiss_cooldown_minutes') or 0)
+            if cooldown_mins > 0:
+                du = dict(state.get('dismissed_until') or {})
+                du[ad_id] = (now + timedelta(minutes=cooldown_mins)).isoformat()
+                tx.set(state_ref, {**state, 'user_id': g.user_id, 'audience': audience, 'dismissed_until': du, 'updated_at': ts})
             tx.update(ad_ref, {'dismiss_count': int(ad.get('dismiss_count') or 0) + 1, 'updated_at': ts})
+        elif event_type == 'listing_view':
+            tx.update(ad_ref, {'listing_view_count': int(ad.get('listing_view_count') or 0) + 1, 'updated_at': ts})
         tx.set(ev_ref, {
             'user_id': g.user_id,
             'advertisement_id': ad_id,
@@ -235,6 +573,68 @@ def record_advertisement_event(advertisement_id):
 
     body, status = record(db().transaction())
     return jsonify(body), status
+
+
+def _analytics_payload(ad_id, ad):
+    now = datetime.now(timezone.utc)
+    _, _, day_bucket = _buckets(now)
+    impressions = int(ad.get('impression_count') or 0)
+    clicks = int(ad.get('click_count') or 0)
+    ctr = round((clicks / impressions) * 100.0, 2) if impressions > 0 else 0.0
+    spent_total = int(ad.get('spent_total_paise') or 0)
+    spent_daily = int(ad.get('spent_daily_paise') or 0) if ad.get('spent_day_bucket') == day_bucket else 0
+    budget_total = ad.get('budget_total_paise')
+    t_cap = ad.get('total_impression_cap')
+    return {
+        'advertisement_id': ad_id,
+        'title': ad.get('title') or '',
+        'approval_status': ad.get('approval_status') or 'approved',
+        'is_active': ad.get('is_active') is True,
+        'is_paused': ad.get('is_paused') is True,
+        'starts_at': ad.get('starts_at'),
+        'ends_at': ad.get('ends_at'),
+        'impression_count': impressions,
+        'unique_reach_count': int(ad.get('unique_reach_count') or 0),
+        'click_count': clicks,
+        'dismiss_count': int(ad.get('dismiss_count') or 0),
+        'listing_view_count': int(ad.get('listing_view_count') or 0),
+        'ctr': ctr,
+        'customer_reach_count': int(ad.get('customer_reach_count') or 0),
+        'vendor_reach_count': int(ad.get('vendor_reach_count') or 0),
+        'area_counts': ad.get('area_counts') or {},
+        'placement_counts': ad.get('placement_counts') or {},
+        'remaining_impressions': max(0, t_cap - impressions) if isinstance(t_cap, int) else None,
+        'total_impression_cap': t_cap,
+        'budget_total_paise': budget_total,
+        'budget_daily_paise': ad.get('budget_daily_paise'),
+        'spent_total_paise': spent_total,
+        'spent_daily_paise': spent_daily,
+        'budget_remaining_paise': max(0, budget_total - spent_total) if isinstance(budget_total, int) else None,
+        'is_estimate_only': True,
+    }
+
+
+@advertisements_bp.get('/admin/advertisements/<advertisement_id>/analytics')
+@require_role('admin', 'super_admin')
+def admin_advertisement_analytics(advertisement_id):
+    ad_id = _id(advertisement_id, 'advertisement_id')
+    snap = doc(ADVERTISEMENTS, ad_id).get()
+    if not snap.exists:
+        raise KhataError('Advertisement not found', 404)
+    return jsonify(_analytics_payload(ad_id, snap.to_dict() or {}))
+
+
+@advertisements_bp.get('/vendor/advertisements/<advertisement_id>/analytics')
+@require_role('vendor')
+def vendor_advertisement_analytics(advertisement_id):
+    ad_id = _id(advertisement_id, 'advertisement_id')
+    snap = doc(ADVERTISEMENTS, ad_id).get()
+    if not snap.exists:
+        raise KhataError('Advertisement not found', 404)
+    data = snap.to_dict() or {}
+    if data.get('creator_id') != g.user_id:
+        raise KhataError('Not your advertisement', 403)
+    return jsonify(_analytics_payload(ad_id, data))
 
 
 @advertisements_bp.get('/admin/advertisements')
@@ -326,8 +726,16 @@ def create_advertisement():
             'creator_role': 'admin',
             'approval_status': 'approved',
             'impression_count': 0,
+            'unique_reach_count': 0,
             'click_count': 0,
             'dismiss_count': 0,
+            'listing_view_count': 0,
+            'customer_reach_count': 0,
+            'vendor_reach_count': 0,
+            'area_counts': {},
+            'placement_counts': {},
+            'spent_total_paise': 0,
+            'spent_daily_paise': 0,
             'created_by': g.user_id,
             'updated_by': g.user_id,
             'created_at': timestamp,
@@ -504,14 +912,37 @@ def list_vendor_advertisements():
     return jsonify(values)
 
 
+def _validate_linked_promotion(linked_id, owner_id=None):
+    if not linked_id:
+        return
+    snap = doc(PROMOTIONS, linked_id).get()
+    if not snap.exists:
+        raise KhataError('Linked promotion not found', 400)
+    if owner_id is not None:
+        promo = snap.to_dict() or {}
+        owners = {
+            val for val in (promo.get('owner_id'), promo.get('vendor_id'), promo.get('shop_id'))
+            if val is not None
+        }
+        if owner_id not in owners:
+            raise KhataError('Cannot link a promotion owned by another vendor', 403)
+
+
 @advertisements_bp.post('/vendor/advertisements')
 @require_role('vendor')
 def create_vendor_advertisement():
     payload = _payload()
-    allowed = FIELDS - {'is_paused'}
+    allowed = FIELDS - {'is_paused', 'vendor_id', 'shop_id'}
     if set(payload) - allowed:
         raise KhataError('Unsupported advertisement fields')
-    content = _content({**payload, 'is_active': True, 'target_audience': payload.get('target_audience') or 'customer'})
+    content = _content({
+        **payload,
+        'vendor_id': g.user_id,
+        'shop_id': g.user_id,
+        'is_active': True,
+        'target_audience': payload.get('target_audience') or 'customer',
+    })
+    _validate_linked_promotion(content.get('linked_promotion_id'), owner_id=g.user_id)
     ref = col(ADVERTISEMENTS).document()
     ts = now_iso()
     data = {
@@ -522,15 +953,28 @@ def create_vendor_advertisement():
         'approval_status': 'pending_approval',
         'rejection_reason': None,
         'impression_count': 0,
+        'unique_reach_count': 0,
         'click_count': 0,
         'dismiss_count': 0,
+        'listing_view_count': 0,
+        'customer_reach_count': 0,
+        'vendor_reach_count': 0,
+        'area_counts': {},
+        'placement_counts': {},
+        'spent_total_paise': 0,
+        'spent_daily_paise': 0,
         'created_by': g.user_id,
         'updated_by': g.user_id,
         'created_at': ts,
         'updated_at': ts,
         'deleted_at': None,
     }
-    ref.set(data)
+
+    @firestore.transactional
+    def create(tx):
+        tx.create(ref, data)
+
+    create(db().transaction())
     return jsonify({**data, 'uid': ref.id}), 201
 
 
@@ -538,7 +982,7 @@ def create_vendor_advertisement():
 @require_role('vendor')
 def update_vendor_advertisement(advertisement_id):
     payload = _payload()
-    allowed = FIELDS - {'is_paused'}
+    allowed = FIELDS - {'is_paused', 'vendor_id', 'shop_id'}
     if set(payload) - (allowed | {'revision'}) or not (set(payload) & allowed):
         raise KhataError('Supply revision and advertisement fields to update')
     revision = _revision(payload)
@@ -554,7 +998,13 @@ def update_vendor_advertisement(advertisement_id):
             raise KhataError('Not your advertisement', 403)
         if data.get('revision') != revision:
             raise KhataError('Advertisement changed; review the latest revision', 409)
-        content = _content({**data, **{k: v for k, v in payload.items() if k in allowed}, 'is_active': True})
+        content = _content({
+            **data,
+            **{k: v for k, v in payload.items() if k in allowed},
+            'vendor_id': g.user_id,
+            'shop_id': g.user_id,
+            'is_active': True,
+        })
         ts = now_iso()
         changes = {
             **content,
@@ -567,4 +1017,6 @@ def update_vendor_advertisement(advertisement_id):
         tx.update(ref, changes)
         return {**data, **changes, 'uid': ref.id}
 
+    if 'linked_promotion_id' in payload and payload.get('linked_promotion_id'):
+        _validate_linked_promotion(payload['linked_promotion_id'], owner_id=g.user_id)
     return jsonify(update(db().transaction()))
