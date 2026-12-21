@@ -1,0 +1,54 @@
+name: Cleanup GitHub Actions Artifacts
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Preview artifacts without deleting
+        required: true
+        default: true
+        type: boolean
+      keep_latest:
+        description: "Number of latest backend deployment artifacts to keep"
+        required: false
+        default: "2"
+        type: string
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: cleanup-artifacts-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    name: Cleanup Managed Artifacts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout cleanup script
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+
+      - name: Run artifact cleanup
+        uses: actions/github-script@v7
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          KEEP_LATEST: ${{ inputs.keep_latest }}
+        with:
+          script: |
+            const { cleanupArtifacts } = require('./.github/scripts/artifact_cleanup.js');
+            const keepLatest = Math.max(1, parseInt(process.env.KEEP_LATEST || '2', 10) || 2);
+            const dryRun = String(process.env.DRY_RUN) === 'true';
+            await cleanupArtifacts({
+              github,
+              context,
+              core,
+              dryRun,
+              rules: [
+                { name: 'backend-deploy', prefixes: ['backend-deploy', 'backend-package'], keepLatest },
+                { name: 'test-reports', prefixes: ['backend-test-report', 'test-report'], keepLatest: 1 },
+              ],
+            });
