@@ -4,8 +4,8 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Preview artifacts to delete without actually deleting"
-        required: false
+        description: Preview artifacts without deleting
+        required: true
         default: true
         type: boolean
       keep_latest:
