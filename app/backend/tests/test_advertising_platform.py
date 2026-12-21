@@ -445,6 +445,91 @@ class AdvertisingPlatformTests(unittest.TestCase):
         self.assertEqual(feed2.status_code, 200)
         self.assertEqual([a['title'] for a in feed2.json], ['Banner Two'])
 
+    def test_public_pincode_lookup_separates_district_and_division_for_577139(self):
+        fake_response = [{
+            'Status': 'Success',
+            'PostOffice': [{
+                'Name': 'Tarikere',
+                'Block': 'Tarikere',
+                'District': 'Chikkamagaluru',
+                'Division': 'Mysore Division',
+                'State': 'Karnataka',
+            }],
+        }]
+        with patch.object(ads, '_fetch_pincode_json', return_value=fake_response):
+            r = self.request('GET', '/locations/pincode/577139', user='customer1')
+        self.assertEqual(r.status_code, 200)
+        loc = r.json['localities'][0]
+        self.assertEqual(loc['district'], 'Chikkamagaluru')
+        self.assertEqual(loc['division'], 'Mysore Division')
+        self.assertEqual(loc['state'], 'Karnataka')
+        self.assertEqual(loc['pincode'], '577139')
+
+        # Even if upstream mistakenly puts "Mysore Division" in District, never map it to district.
+        bad_response = [{
+            'Status': 'Success',
+            'PostOffice': [{
+                'Name': 'Tarikere',
+                'Block': 'Tarikere',
+                'District': 'Mysore Division',
+                'Division': '',
+                'State': 'Karnataka',
+            }],
+        }]
+        with patch.object(ads, '_fetch_pincode_json', return_value=bad_response):
+            r2 = self.request('GET', '/locations/pincode/577139', user='customer1')
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(r2.json['localities'][0]['district'], '')
+        self.assertEqual(r2.json['localities'][0]['division'], 'Mysore Division')
+
+    def test_all_audience_scrolling_ad_and_notifications(self):
+        # Add a shop_owner role user to confirm vendor role alias resolution.
+        self.store.data[(storage.USERS, 'owner_alias')] = {
+            'role': 'shop_owner',
+            'is_suspended': False,
+            'notifications_enabled': True,
+        }
+        created = self.create(
+            title='All Audience Scroll',
+            target_audience='all',
+            placement='scrolling_banner',
+            destination_type='route',
+            destination_value='/customer/advertisements',
+        )
+        self.assertEqual(created.status_code, 201)
+        ad_id = created.json['uid']
+
+        # Both customer (without GPS) and vendor receive the unrestricted 'all' scrolling ad.
+        cust_feed = self.request('GET', '/advertisements/feed?workspace=customer&placement=scrolling_banner', user='customer1')
+        vend_feed = self.request('GET', '/advertisements/feed?workspace=vendor&placement=scrolling_banner', user='vendor1')
+        self.assertIn(ad_id, [a['uid'] for a in cust_feed.json])
+        self.assertIn(ad_id, [a['uid'] for a in vend_feed.json])
+
+        # Restricted PIN-code ad filters out wrong PIN and allows matching PIN.
+        pin_ad = self.create(
+            title='PIN 577139 Only',
+            target_audience='customer',
+            placement='home_banner',
+            target_pincode='577139',
+        )
+        self.assertEqual(pin_ad.status_code, 201)
+        pin_id = pin_ad.json['uid']
+        wrong = self.request('GET', '/advertisements/feed?workspace=customer&placement=home_banner&pincode=560001', user='customer1')
+        right = self.request('GET', '/advertisements/feed?workspace=customer&placement=home_banner&pincode=577139', user='customer1')
+        self.assertNotIn(pin_id, [a['uid'] for a in wrong.json])
+        self.assertIn(pin_id, [a['uid'] for a in right.json])
+
+        # Notifications created for customer, vendor, and shop_owner with full metadata.
+        rev = created.json['revision']
+        self.assertIn((storage.NOTIFICATIONS, f'cust_ad_{ad_id}_{rev}_customer1'), self.store.data)
+        self.assertIn((storage.NOTIFICATIONS, f'cust_ad_{ad_id}_{rev}_vendor1'), self.store.data)
+        self.assertIn((storage.NOTIFICATIONS, f'cust_ad_{ad_id}_{rev}_owner_alias'), self.store.data)
+        cust_notif = self.store.data[(storage.NOTIFICATIONS, f'cust_ad_{ad_id}_{rev}_customer1')]
+        self.assertEqual(cust_notif['advertisement_id'], ad_id)
+        self.assertEqual(cust_notif['destination_type'], 'route')
+        self.assertEqual(cust_notif['destination_value'], '/customer/advertisements')
+        self.assertEqual(cust_notif['workspace_type'], 'customer')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -778,9 +778,7 @@ def search_shops_for_advertisement():
     return jsonify(matches[:limit])
 
 
-@advertisements_bp.get('/admin/advertisements/locations/pincode/<pincode>')
-@require_role('admin', 'super_admin')
-def lookup_pincode_location(pincode):
+def _lookup_pincode_payload(pincode):
     clean = (pincode or '').strip()
     if not _PINCODE_RE.match(clean):
         raise KhataError('Enter a valid 6-digit Indian PIN code', 422)
@@ -799,17 +797,25 @@ def lookup_pincode_location(pincode):
         if not isinstance(po, dict):
             continue
         loc_name = str(po.get('Name') or '').strip()
-        city = str(po.get('Block') or po.get('Division') or po.get('District') or '').strip()
-        district = str(po.get('District') or '').strip()
+        raw_district = str(po.get('District') or '').strip()
+        raw_division = str(po.get('Division') or '').strip()
+        raw_block = str(po.get('Block') or '').strip()
+        # Never confuse an administrative division with a district.
+        if 'division' in raw_district.lower():
+            if not raw_division:
+                raw_division = raw_district
+            raw_district = ''
+        city = raw_block if raw_block and raw_block.upper() != 'NA' else (raw_district or loc_name)
         state = str(po.get('State') or '').strip()
-        key = (loc_name.lower(), city.lower(), district.lower(), state.lower())
+        key = (loc_name.lower(), city.lower(), raw_district.lower(), state.lower())
         if key in seen:
             continue
         seen.add(key)
         localities.append({
             'locality': loc_name,
             'city': city,
-            'district': district,
+            'district': raw_district,
+            'division': raw_division,
             'state': state,
             'pincode': clean,
             # Official India Post API does not supply verified GPS coordinates.
@@ -818,12 +824,24 @@ def lookup_pincode_location(pincode):
         })
     if not localities:
         raise KhataError('No locations found for this PIN code', 404)
-    return jsonify({
+    return {
         'pincode': clean,
         'localities': localities,
         'source': 'india_post',
         'has_coordinates': False,
-    })
+    }
+
+
+@advertisements_bp.get('/locations/pincode/<pincode>')
+@require_role('customer', 'vendor', 'service', 'admin', 'super_admin')
+def public_lookup_pincode_location(pincode):
+    return jsonify(_lookup_pincode_payload(pincode))
+
+
+@advertisements_bp.get('/admin/advertisements/locations/pincode/<pincode>')
+@require_role('admin', 'super_admin')
+def lookup_pincode_location(pincode):
+    return jsonify(_lookup_pincode_payload(pincode))
 
 
 @advertisements_bp.get('/admin/advertisements/routes')
@@ -868,40 +886,44 @@ def _notify_customers_for_advertisement(ad_id, data):
     events = []
     pending_writes = []
     for role_name in sorted(target_roles):
-        for snap in col(USERS).where(filter=FieldFilter('role', '==', role_name)).stream():
-            u = snap.to_dict() or {}
-            if u.get('is_suspended') or u.get('notifications_enabled') is False or u.get('promotion_notifications_enabled') is False:
-                continue
-            notif_id = f'cust_ad_{ad_id}_{revision}_{snap.id}'
-            notif_ref = doc(NOTIFICATIONS, notif_id)
-            if notif_ref.get().exists:
-                continue
-            dest_type = (data.get('destination_type') or 'none').strip().lower()
-            dest_value = str(data.get('destination_value') or '').strip()
-            shop_id = str(data.get('shop_id') or data.get('vendor_id') or '').strip()
-            if dest_type == 'route' and dest_value in _ALLOWED_ROUTES:
-                deep_link = dest_value
-            elif dest_type == 'promotion':
-                deep_link = '/owner/promotions' if role_name == 'vendor' else '/customer/promotions'
-            elif dest_type == 'shop' and dest_value:
-                deep_link = '/customer/catalog' if role_name != 'vendor' else '/owner/advertisements'
-            else:
-                deep_link = '/owner/advertisements' if role_name == 'vendor' else '/customer/advertisements'
-            event = {
-                **notification_data(snap.id, 'advertisement', title, body, ad_id, workspace_type=role_name),
-                'advertisement_id': ad_id,
-                'destination_type': dest_type,
-                'destination_value': dest_value,
-                'shop_id': shop_id,
-                'deep_link': deep_link,
-                'image_url': data.get('image_url'),
-            }
-            pending_writes.append((notif_ref, event))
-            events.append(event)
-            if len(events) >= 200:
+        role_events = 0
+        query_roles = sorted(_VENDOR_ROLES) if role_name == 'vendor' else [role_name]
+        for q_role in query_roles:
+            for snap in col(USERS).where(filter=FieldFilter('role', '==', q_role)).stream():
+                u = snap.to_dict() or {}
+                if u.get('is_suspended') or u.get('notifications_enabled') is False or u.get('promotion_notifications_enabled') is False:
+                    continue
+                notif_id = f'cust_ad_{ad_id}_{revision}_{snap.id}'
+                notif_ref = doc(NOTIFICATIONS, notif_id)
+                if notif_ref.get().exists:
+                    continue
+                dest_type = (data.get('destination_type') or 'none').strip().lower()
+                dest_value = str(data.get('destination_value') or '').strip()
+                shop_id = str(data.get('shop_id') or data.get('vendor_id') or '').strip()
+                if dest_type == 'route' and dest_value in _ALLOWED_ROUTES:
+                    deep_link = dest_value
+                elif dest_type == 'promotion':
+                    deep_link = '/owner/promotions' if role_name == 'vendor' else '/customer/promotions'
+                elif dest_type == 'shop' and dest_value:
+                    deep_link = '/customer/catalog' if role_name != 'vendor' else '/owner/advertisements'
+                else:
+                    deep_link = '/owner/advertisements' if role_name == 'vendor' else '/customer/advertisements'
+                event = {
+                    **notification_data(snap.id, 'advertisement', title, body, ad_id, workspace_type=role_name),
+                    'advertisement_id': ad_id,
+                    'destination_type': dest_type,
+                    'destination_value': dest_value,
+                    'shop_id': shop_id,
+                    'deep_link': deep_link,
+                    'image_url': data.get('image_url'),
+                }
+                pending_writes.append((notif_ref, event))
+                events.append(event)
+                role_events += 1
+                if role_events >= 200:
+                    break
+            if role_events >= 200:
                 break
-        if len(events) >= 200:
-            break
     if pending_writes:
         @firestore.transactional
         def persist(tx):
