@@ -406,6 +406,45 @@ class AdvertisingPlatformTests(unittest.TestCase):
         self.assertEqual(match['target_audience'], 'customer')
         self.assertEqual(match['placement'], 'home_popup')
 
+    def test_inline_impression_does_not_pollute_popup_cycle_and_feed_honors_caps(self):
+        popup = self.create(title='Popup Only', placement='home_popup', priority=10)
+        banner1 = self.create(title='Banner One', placement='home_banner', priority=20, per_user_cap=1)
+        banner2 = self.create(title='Banner Two', placement='home_banner', priority=15)
+        self.assertEqual(popup.status_code, 201)
+        self.assertEqual(banner1.status_code, 201)
+        self.assertEqual(banner2.status_code, 201)
+        b1_id = banner1.json['uid']
+        p_id = popup.json['uid']
+
+        # Both banner ads are initially returned.
+        feed1 = self.request('GET', '/advertisements/feed?workspace=customer&placement=home_banner', user='customer1')
+        self.assertEqual(feed1.status_code, 200)
+        self.assertEqual([a['title'] for a in feed1.json], ['Banner One', 'Banner Two'])
+
+        # Displaying banner1 increments its cap, but must NOT mark it in popup completed_ad_ids.
+        disp = self.request(
+            'POST',
+            f'/advertisements/{b1_id}/events',
+            user='customer1',
+            body={'event': 'displayed', 'idempotency_key': 'b1_disp_1', 'workspace': 'customer'},
+        )
+        self.assertEqual(disp.status_code, 201)
+        state = self.store.data[(ads.ADVERTISEMENT_USER_STATE, 'customer1__customer')]
+        self.assertNotIn(b1_id, state.get('completed_ad_ids') or [])
+        self.assertIsNone(state.get('last_ad_id'))
+
+        # Popup active endpoint still returns the popup ad strictly.
+        active_popup = self.request(
+            'GET', '/advertisements/active?workspace=customer&placement=home_popup', user='customer1'
+        )
+        self.assertEqual(active_popup.status_code, 200)
+        self.assertEqual(active_popup.json['uid'], p_id)
+
+        # Feed honors per_user_cap on banner1 while keeping banner2 visible.
+        feed2 = self.request('GET', '/advertisements/feed?workspace=customer&placement=home_banner', user='customer1')
+        self.assertEqual(feed2.status_code, 200)
+        self.assertEqual([a['title'] for a in feed2.json], ['Banner Two'])
+
 
 if __name__ == '__main__':
     unittest.main()

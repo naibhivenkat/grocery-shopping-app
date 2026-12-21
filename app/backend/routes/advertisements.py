@@ -432,7 +432,9 @@ def advertisement_feed():
     placement = (request.args.get('placement') or '').strip().lower() or None
     if placement and placement not in _PLACEMENTS:
         raise KhataError('Invalid placement')
-    ordered = _eligible_ads(now, audience, placement=placement, location=_parse_req_location(), state=None)
+    state_snap = doc(ADVERTISEMENT_USER_STATE, f'{g.user_id}__{audience}').get()
+    state = state_snap.to_dict() or {} if state_snap.exists else {}
+    ordered = _eligible_ads(now, audience, placement=placement, location=_parse_req_location(), state=state)
     return jsonify(ordered)
 
 
@@ -517,20 +519,21 @@ def record_advertisement_event(advertisement_id):
             h_counts[ad_id] = h_val + 1
             d_counts[ad_id] = d_val + 1
             u_counts[ad_id] = u_val + 1
-            if ad_id in completed:
-                cycle_id += 1
-                completed = [ad_id]
-            else:
-                completed.append(ad_id)
+            p_key = ad.get('placement') or 'home_popup'
+            is_popup = p_key == 'home_popup'
+            if is_popup:
+                if ad_id in completed:
+                    cycle_id += 1
+                    completed = [ad_id]
+                else:
+                    completed.append(ad_id)
 
-            tx.set(state_ref, {
+            state_updates = {
                 **state,
                 'user_id': g.user_id,
                 'audience': audience,
                 'cycle_id': cycle_id,
                 'completed_ad_ids': completed,
-                'last_ad_id': ad_id,
-                'last_popup_displayed_at': ts,
                 'minute_bucket': minute_bucket,
                 'minute_counts': m_counts,
                 'hour_bucket': hour_bucket,
@@ -539,11 +542,14 @@ def record_advertisement_event(advertisement_id):
                 'day_counts': d_counts,
                 'user_counts': u_counts,
                 'updated_at': ts,
-            })
+            }
+            if is_popup:
+                state_updates['last_ad_id'] = ad_id
+                state_updates['last_popup_displayed_at'] = ts
+            tx.set(state_ref, state_updates)
             if is_new_reach:
                 tx.set(reach_ref, {'advertisement_id': ad_id, 'user_id': g.user_id, 'audience': audience, 'first_seen_at': ts})
             placement_counts = dict(ad.get('placement_counts') or {})
-            p_key = ad.get('placement') or 'home_popup'
             placement_counts[p_key] = int(placement_counts.get(p_key) or 0) + 1
             area_counts = dict(ad.get('area_counts') or {})
             if area_label:
