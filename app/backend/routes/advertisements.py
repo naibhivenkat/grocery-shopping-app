@@ -319,6 +319,21 @@ def _budget_available(raw, day_bucket, extra_paise=0):
     return True
 
 
+def _normalize_legacy_ad(raw):
+    data = dict(raw or {})
+    if not data.get('image_url'):
+        media = data.get('media') if isinstance(data.get('media'), dict) else {}
+        for fallback in (data.get('imageUrl'), data.get('image'), data.get('url'), media.get('image_url'), media.get('url')):
+            if isinstance(fallback, str) and fallback.strip() and urlsplit(fallback.strip()).scheme == 'https':
+                data['image_url'] = fallback.strip()
+                break
+    if not data.get('target_audience'):
+        data['target_audience'] = 'customer'
+    if not data.get('placement'):
+        data['placement'] = 'home_popup'
+    return data
+
+
 def _eligible_ads(now, audience, placement=None, location=None, state=None):
     minute_bucket, hour_bucket, day_bucket = _buckets(now)
     minute_counts = (state or {}).get('minute_counts') if (state or {}).get('minute_bucket') == minute_bucket else {}
@@ -335,7 +350,7 @@ def _eligible_ads(now, audience, placement=None, location=None, state=None):
     loc = location or {}
     candidates = []
     for snapshot in col(ADVERTISEMENTS).stream():
-        data = to_dict(snapshot)
+        data = _normalize_legacy_ad(to_dict(snapshot))
         if data.get('is_active') is not True or data.get('is_paused') is True or data.get('deleted_at'):
             continue
         approval = data.get('approval_status')
@@ -819,13 +834,7 @@ def list_advertisements():
         raw = snapshot.to_dict() or {}
         if raw.get('deleted_at'):
             continue
-        item = to_dict(snapshot)
-        if not item.get('image_url'):
-            media = raw.get('media') if isinstance(raw.get('media'), dict) else {}
-            for fallback in (raw.get('imageUrl'), raw.get('image'), raw.get('url'), media.get('image_url'), media.get('url')):
-                if isinstance(fallback, str) and fallback.strip() and urlsplit(fallback.strip()).scheme == 'https':
-                    item['image_url'] = fallback.strip()
-                    break
+        item = _normalize_legacy_ad(to_dict(snapshot))
         values.append(item)
     values.sort(key=lambda value: (value.get('updated_at') or '', value['uid']), reverse=True)
     return jsonify(values)
@@ -861,9 +870,24 @@ def _notify_customers_for_advertisement(ad_id, data):
             notif_ref = doc(NOTIFICATIONS, notif_id)
             if notif_ref.get().exists:
                 continue
+            dest_type = (data.get('destination_type') or 'none').strip().lower()
+            dest_value = str(data.get('destination_value') or '').strip()
+            shop_id = str(data.get('shop_id') or data.get('vendor_id') or '').strip()
+            if dest_type == 'route' and dest_value in _ALLOWED_ROUTES:
+                deep_link = dest_value
+            elif dest_type == 'promotion':
+                deep_link = '/owner/promotions' if role_name == 'vendor' else '/customer/promotions'
+            elif dest_type == 'shop' and dest_value:
+                deep_link = '/customer/catalog' if role_name != 'vendor' else '/owner/advertisements'
+            else:
+                deep_link = '/owner/advertisements' if role_name == 'vendor' else '/customer/advertisements'
             event = {
                 **notification_data(snap.id, 'advertisement', title, body, ad_id, workspace_type=role_name),
                 'advertisement_id': ad_id,
+                'destination_type': dest_type,
+                'destination_value': dest_value,
+                'shop_id': shop_id,
+                'deep_link': deep_link,
                 'image_url': data.get('image_url'),
             }
             pending_writes.append((notif_ref, event))

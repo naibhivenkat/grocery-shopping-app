@@ -368,6 +368,44 @@ class AdvertisingPlatformTests(unittest.TestCase):
         self.assertEqual(vend_banner.status_code, 200)
         self.assertEqual([a['title'] for a in vend_banner.json], ['All Audience Banner'])
 
+    def test_notification_payload_contains_ad_id_and_destination(self):
+        created = self.create(
+            title='Welcome to ALL LOCAL!',
+            ad_type='greeting',
+            destination_type='route',
+            destination_value='/customer/advertisements',
+        )
+        self.assertEqual(created.status_code, 201)
+        ad_id = created.json['uid']
+        # self.create() already notifies eligible customers idempotently.
+        notif_key = (storage.NOTIFICATIONS, f'cust_ad_{ad_id}_1_customer1')
+        self.assertIn(notif_key, self.store.data)
+        ev = self.store.data[notif_key]
+        self.assertEqual(ev.get('type'), 'advertisement')
+        self.assertEqual(ev.get('advertisement_id'), ad_id)
+        self.assertEqual(ev.get('reference_id'), ad_id)
+        self.assertEqual(ev.get('destination_type'), 'route')
+        self.assertEqual(ev.get('destination_value'), '/customer/advertisements')
+        self.assertEqual(ev.get('deep_link'), '/customer/advertisements')
+
+    def test_legacy_record_normalized_for_delivery_eligibility(self):
+        self.store.data[(ads.ADVERTISEMENTS, 'legacy_live')] = {
+            'title': 'Legacy Live Banner',
+            'imageUrl': 'https://cdn.example.com/legacy-live.png',
+            'starts_at': self.content['starts_at'],
+            'ends_at': self.content['ends_at'],
+            'revision': 1,
+            'is_active': True,
+        }
+        r = self.request('GET', '/advertisements/feed?workspace=customer&placement=home_popup', user='customer1')
+        self.assertEqual(r.status_code, 200)
+        titles = [a['title'] for a in r.json]
+        self.assertIn('Legacy Live Banner', titles)
+        match = [a for a in r.json if a['title'] == 'Legacy Live Banner'][0]
+        self.assertEqual(match['image_url'], 'https://cdn.example.com/legacy-live.png')
+        self.assertEqual(match['target_audience'], 'customer')
+        self.assertEqual(match['placement'], 'home_popup')
+
 
 if __name__ == '__main__':
     unittest.main()
