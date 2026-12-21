@@ -323,6 +323,51 @@ class AdvertisingPlatformTests(unittest.TestCase):
         legacy = [a for a in r.json if a['uid'] == 'legacy_ad'][0]
         self.assertEqual(legacy['image_url'], 'https://cdn.example.com/legacy.png')
 
+    def test_allowed_routes_endpoint_and_expanded_contract(self):
+        self.assertEqual(
+            self.request('GET', '/admin/advertisements/routes', user='customer1').status_code,
+            403,
+        )
+        r = self.request('GET', '/admin/advertisements/routes', user='admin')
+        self.assertEqual(r.status_code, 200)
+        routes = r.json.get('routes', [])
+        for expected in ('/customer/catalog', '/customer/services', '/customer/promotions', '/owner/billing', '/owner/advertisements'):
+            self.assertIn(expected, routes)
+        self.assertEqual(
+            self.create(destination_type='route', destination_value='/customer/catalog').status_code,
+            201,
+        )
+        self.assertEqual(
+            self.create(destination_type='route', destination_value='/nonexistent/route').status_code,
+            422,
+        )
+
+    def test_customer_vendor_all_audience_isolation_and_multiple_feed_items(self):
+        self.create(title='Customer Only 1', target_audience='customer', placement='home_banner', priority=50)
+        self.create(title='Customer Only 2', target_audience='customer', placement='home_banner', priority=40)
+        self.create(title='Vendor Only 1', target_audience='vendor', placement='scrolling_banner', priority=50)
+        self.create(title='All Audience Banner', target_audience='all', placement='home_banner', priority=30)
+        # Pending vendor ad must never appear to customer or vendor
+        self.request(
+            'POST',
+            '/vendor/advertisements',
+            {**self.content, 'title': 'Pending Vendor Ad', 'target_audience': 'all', 'placement': 'home_banner'},
+            user='vendor1',
+        )
+
+        cust_feed = self.request('GET', '/advertisements/feed?workspace=customer&placement=home_banner', user='customer1')
+        self.assertEqual(cust_feed.status_code, 200)
+        cust_titles = [a['title'] for a in cust_feed.json]
+        self.assertEqual(cust_titles, ['Customer Only 1', 'Customer Only 2', 'All Audience Banner'])
+
+        vend_feed = self.request('GET', '/advertisements/feed?workspace=vendor&placement=scrolling_banner', user='vendor1')
+        self.assertEqual(vend_feed.status_code, 200)
+        self.assertEqual([a['title'] for a in vend_feed.json], ['Vendor Only 1'])
+
+        vend_banner = self.request('GET', '/advertisements/feed?workspace=vendor&placement=home_banner', user='vendor1')
+        self.assertEqual(vend_banner.status_code, 200)
+        self.assertEqual([a['title'] for a in vend_banner.json], ['All Audience Banner'])
+
 
 if __name__ == '__main__':
     unittest.main()

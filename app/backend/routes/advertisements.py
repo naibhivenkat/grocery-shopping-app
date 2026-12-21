@@ -61,8 +61,31 @@ _PLACEMENTS = {'home_popup', 'home_banner', 'scrolling_banner', 'banner_carousel
 _AD_TYPES = {'greeting', 'announcement', 'shop', 'product', 'area', 'festival', 'promotional'}
 _DEST_TYPES = {'none', 'shop', 'product', 'promotion', 'route', 'external_url'}
 _ALLOWED_ROUTES = {
-    '/customer/home', '/customer/promotions', '/customer/advertisements',
-    '/customer/favorites', '/owner/home', '/owner/promotions', '/owner/advertisements',
+    '/customer/home',
+    '/customer/advertisements',
+    '/customer/promotions',
+    '/customer/catalog',
+    '/customer/favorites',
+    '/customer/cart',
+    '/customer/orders',
+    '/customer/khata',
+    '/customer/services',
+    '/customer/bookings',
+    '/customer/profile',
+    '/customer/settings',
+    '/owner/home',
+    '/owner/advertisements',
+    '/owner/promotions',
+    '/owner/orders',
+    '/owner/manage-items',
+    '/owner/add-item',
+    '/owner/billing',
+    '/owner/khata',
+    '/owner/analytics',
+    '/owner/subscription',
+    '/owner/profile',
+    '/owner/shop-location',
+    '/owner/settings',
 }
 _BLOCKED_PAGE_PATTERNS = re.compile(
     r'(/search/|/tag/|/discover/|/explore/|\.html?(\?|$)|\.php(\?|$)|\.aspx(\?|$))', re.IGNORECASE
@@ -782,6 +805,12 @@ def lookup_pincode_location(pincode):
     })
 
 
+@advertisements_bp.get('/admin/advertisements/routes')
+@require_role('admin', 'super_admin')
+def list_allowed_advertisement_routes():
+    return jsonify({'routes': sorted(_ALLOWED_ROUTES)})
+
+
 @advertisements_bp.get('/admin/advertisements')
 @require_role('admin', 'super_admin')
 def list_advertisements():
@@ -791,8 +820,12 @@ def list_advertisements():
         if raw.get('deleted_at'):
             continue
         item = to_dict(snapshot)
-        if not item.get('image_url') and isinstance(raw.get('imageUrl'), str) and raw['imageUrl'].strip():
-            item['image_url'] = raw['imageUrl'].strip()
+        if not item.get('image_url'):
+            media = raw.get('media') if isinstance(raw.get('media'), dict) else {}
+            for fallback in (raw.get('imageUrl'), raw.get('image'), raw.get('url'), media.get('image_url'), media.get('url')):
+                if isinstance(fallback, str) and fallback.strip() and urlsplit(fallback.strip()).scheme == 'https':
+                    item['image_url'] = fallback.strip()
+                    break
         values.append(item)
     values.sort(key=lambda value: (value.get('updated_at') or '', value['uid']), reverse=True)
     return jsonify(values)
