@@ -40,6 +40,7 @@ FIELDS = {
     'vendor_id', 'shop_id', 'linked_promotion_id',
     'target_state', 'target_district', 'target_city', 'target_locality', 'target_pincode',
     'target_lat', 'target_lng', 'target_radius_km',
+    'location_targeting_enabled',
     'minute_cap', 'total_impression_cap', 'per_user_cap',
     'dismiss_cooldown_minutes', 'popup_countdown_seconds',
     'budget_total_paise', 'budget_daily_paise',
@@ -53,7 +54,7 @@ PUBLIC_FIELDS = {
     'ad_type', 'cta_label', 'destination_type', 'destination_value',
     'vendor_id', 'shop_id', 'linked_promotion_id',
     'target_state', 'target_district', 'target_city', 'target_locality', 'target_pincode',
-    'target_radius_km', 'popup_countdown_seconds', 'dismiss_cooldown_minutes',
+    'target_radius_km', 'location_targeting_enabled', 'popup_countdown_seconds', 'dismiss_cooldown_minutes',
     'minute_cap', 'total_impression_cap', 'per_user_cap',
 }
 _AUDIENCES = {'customer', 'vendor', 'all'}
@@ -181,6 +182,9 @@ def _content(payload):
     target_lat = _opt_float(payload, 'target_lat', -90.0, 90.0)
     target_lng = _opt_float(payload, 'target_lng', -180.0, 180.0)
     target_radius_km = _opt_float(payload, 'target_radius_km', 0.1, 200.0)
+    location_targeting_enabled = payload.get('location_targeting_enabled')
+    if location_targeting_enabled is not None and type(location_targeting_enabled) is not bool:
+        raise KhataError('location_targeting_enabled must be true or false')
 
     is_paused = payload.get('is_paused', False)
     if type(is_paused) is not bool:
@@ -225,6 +229,7 @@ def _content(payload):
         'target_lat': target_lat,
         'target_lng': target_lng,
         'target_radius_km': target_radius_km,
+        'location_targeting_enabled': location_targeting_enabled,
         'minute_cap': _opt_int(payload, 'minute_cap', 1, 100),
         'hourly_cap': _opt_int(payload, 'hourly_cap', 1, 1000),
         'daily_cap': _opt_int(payload, 'daily_cap', 1, 10000),
@@ -368,7 +373,7 @@ def _eligible_ads(now, audience, placement=None, location=None, state=None):
             continue
         if placement and value['placement'] != placement:
             continue
-        if not _matches_location(value, **loc):
+        if value.get('location_targeting_enabled') is not False and not _matches_location(value, **loc):
             continue
         if not _budget_available(data, day_bucket):
             continue

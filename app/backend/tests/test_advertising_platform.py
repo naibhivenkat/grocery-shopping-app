@@ -530,6 +530,102 @@ class AdvertisingPlatformTests(unittest.TestCase):
         self.assertEqual(cust_notif['destination_value'], '/customer/advertisements')
         self.assertEqual(cust_notif['workspace_type'], 'customer')
 
+    def test_location_targeting_toggle_and_explicit_null_clearing(self):
+        created = self.create(
+            title='Targeted Promo',
+            placement='home_banner',
+            target_audience='customer',
+            location_targeting_enabled=True,
+            target_state='Karnataka',
+            target_district='Chikkamagaluru',
+            target_city='Koppa',
+            target_locality='Agalagandi',
+            target_pincode='577139',
+            target_lat=13.5,
+            target_lng=75.3,
+            target_radius_km=5.0,
+            cta_label='Shop Now',
+        )
+        self.assertEqual(created.status_code, 201)
+        ad_id = created.json['uid']
+
+        # When ON, non-matching customer is excluded.
+        miss = self.request('GET', '/advertisements/feed?workspace=customer&placement=home_banner&pincode=560001', user='customer1')
+        self.assertNotIn(ad_id, [a['uid'] for a in miss.json])
+
+        # Editing with OFF and explicit nulls clears all 8 targeting fields + cta_label.
+        updated = self.request(
+            'PUT',
+            f'/admin/advertisements/{ad_id}',
+            user='admin',
+            body={
+                'revision': created.json['revision'],
+                'location_targeting_enabled': False,
+                'target_state': None,
+                'target_district': None,
+                'target_city': None,
+                'target_locality': None,
+                'target_pincode': None,
+                'target_lat': None,
+                'target_lng': None,
+                'target_radius_km': None,
+                'cta_label': None,
+            },
+        )
+        self.assertEqual(updated.status_code, 200)
+        stored = self.store.data[(ads.ADVERTISEMENTS, ad_id)]
+        self.assertIs(stored['location_targeting_enabled'], False)
+        for field in (
+            'target_state', 'target_district', 'target_city', 'target_locality',
+            'target_pincode', 'target_lat', 'target_lng', 'target_radius_km', 'cta_label',
+        ):
+            self.assertIsNone(stored[field])
+
+        # Now eligible without GPS or matching PIN.
+        hit = self.request('GET', '/advertisements/feed?workspace=customer&placement=home_banner', user='customer1')
+        self.assertIn(ad_id, [a['uid'] for a in hit.json])
+
+        # Stale legacy targeting fields are ignored when location_targeting_enabled is explicitly False.
+        self.store.data[(ads.ADVERTISEMENTS, 'stale_disabled')] = {
+            **self.content,
+            'title': 'Stale Disabled',
+            'placement': 'home_banner',
+            'target_audience': 'customer',
+            'approval_status': 'approved',
+            'revision': 1,
+            'location_targeting_enabled': False,
+            'target_pincode': '999999',
+        }
+        stale_hit = self.request('GET', '/advertisements/feed?workspace=customer&placement=home_banner&pincode=560001', user='customer1')
+        self.assertIn('stale_disabled', [a['uid'] for a in stale_hit.json])
+
+        # Legacy record WITHOUT location_targeting_enabled but WITH target_pincode stays restricted.
+        self.store.data[(ads.ADVERTISEMENTS, 'legacy_restricted')] = {
+            **self.content,
+            'title': 'Legacy Restricted',
+            'placement': 'home_banner',
+            'target_audience': 'customer',
+            'approval_status': 'approved',
+            'revision': 1,
+            'target_pincode': '577139',
+        }
+        leg_miss = self.request('GET', '/advertisements/feed?workspace=customer&placement=home_banner&pincode=560001', user='customer1')
+        leg_hit = self.request('GET', '/advertisements/feed?workspace=customer&placement=home_banner&pincode=577139', user='customer1')
+        self.assertNotIn('legacy_restricted', [a['uid'] for a in leg_miss.json])
+        self.assertIn('legacy_restricted', [a['uid'] for a in leg_hit.json])
+
+        # Legacy record WITHOUT location_targeting_enabled and WITHOUT targeting fields stays unrestricted.
+        self.store.data[(ads.ADVERTISEMENTS, 'legacy_open')] = {
+            **self.content,
+            'title': 'Legacy Open',
+            'placement': 'home_banner',
+            'target_audience': 'customer',
+            'approval_status': 'approved',
+            'revision': 1,
+        }
+        open_hit = self.request('GET', '/advertisements/feed?workspace=customer&placement=home_banner', user='customer1')
+        self.assertIn('legacy_open', [a['uid'] for a in open_hit.json])
+
 
 if __name__ == '__main__':
     unittest.main()
