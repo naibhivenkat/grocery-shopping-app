@@ -626,6 +626,76 @@ class AdvertisingPlatformTests(unittest.TestCase):
         open_hit = self.request('GET', '/advertisements/feed?workspace=customer&placement=home_banner', user='customer1')
         self.assertIn('legacy_open', [a['uid'] for a in open_hit.json])
 
+    def test_targeting_modes_pincode_district_state_and_aliases(self):
+        pin_ad = self.create(
+            title='PIN Only Ad',
+            placement='home_banner',
+            target_audience='customer',
+            location_targeting_enabled=True,
+            location_targeting_mode='pincode',
+            target_pincode='577139',
+        )
+        dist_ad = self.create(
+            title='District Only Ad',
+            placement='home_banner',
+            target_audience='customer',
+            location_targeting_enabled=True,
+            location_targeting_mode='district',
+            target_district='Chikkamagaluru',
+            target_state='Karnataka',
+        )
+        state_ad = self.create(
+            title='State Only Ad',
+            placement='home_banner',
+            target_audience='customer',
+            location_targeting_enabled=True,
+            location_targeting_mode='state',
+            target_state='Karnataka',
+        )
+        self.assertEqual(pin_ad.status_code, 201)
+        self.assertEqual(dist_ad.status_code, 201)
+        self.assertEqual(state_ad.status_code, 201)
+
+        # PIN mode matches without GPS/district/city/locality.
+        r_pin = self.request('GET', '/advertisements/feed?workspace=customer&placement=home_banner&pincode=577139', user='customer1')
+        self.assertIn(pin_ad.json['uid'], [a['uid'] for a in r_pin.json])
+        r_pin_miss = self.request('GET', '/advertisements/feed?workspace=customer&placement=home_banner&pincode=560001', user='customer1')
+        self.assertNotIn(pin_ad.json['uid'], [a['uid'] for a in r_pin_miss.json])
+
+        # District mode matches both Chikkamagaluru and legacy alias Chickmagalur.
+        r_dist = self.request('GET', '/advertisements/feed?workspace=customer&placement=home_banner&district=Chickmagalur&state=Karnataka', user='customer1')
+        self.assertIn(dist_ad.json['uid'], [a['uid'] for a in r_dist.json])
+        r_dist_miss = self.request('GET', '/advertisements/feed?workspace=customer&placement=home_banner&district=Bengaluru&state=Karnataka', user='customer1')
+        self.assertNotIn(dist_ad.json['uid'], [a['uid'] for a in r_dist_miss.json])
+
+        # State mode matches state without GPS.
+        r_state = self.request('GET', '/advertisements/feed?workspace=customer&placement=home_banner&state=Karnataka', user='customer1')
+        self.assertIn(state_ad.json['uid'], [a['uid'] for a in r_state.json])
+        r_state_miss = self.request('GET', '/advertisements/feed?workspace=customer&placement=home_banner&state=Kerala', user='customer1')
+        self.assertNotIn(state_ad.json['uid'], [a['uid'] for a in r_state_miss.json])
+
+    def test_text_only_and_compact_advertisements(self):
+        scroll = self.create(title='Text Scroll', placement='scrolling_banner', image_url=None, ad_type='promotional')
+        self.assertEqual(scroll.status_code, 201)
+        self.assertIsNone(scroll.json['image_url'])
+
+        compact = self.create(
+            title='Compact Deal',
+            placement='home_banner',
+            presentation_format='compact',
+            ad_type='product',
+            image_url=None,
+        )
+        self.assertEqual(compact.status_code, 201)
+        self.assertEqual(compact.json['presentation_format'], 'compact')
+
+        greeting = self.create(title='Festival Note', placement='home_banner', ad_type='greeting', image_url=None)
+        self.assertEqual(greeting.status_code, 201)
+
+        # Standard product home_banner still requires an image.
+        req_img = self.create(title='Needs Image', placement='home_banner', presentation_format='standard', ad_type='product', image_url=None)
+        self.assertEqual(req_img.status_code, 422)
+
 
 if __name__ == '__main__':
     unittest.main()

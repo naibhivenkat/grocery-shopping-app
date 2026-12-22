@@ -40,7 +40,7 @@ FIELDS = {
     'vendor_id', 'shop_id', 'linked_promotion_id',
     'target_state', 'target_district', 'target_city', 'target_locality', 'target_pincode',
     'target_lat', 'target_lng', 'target_radius_km',
-    'location_targeting_enabled',
+    'location_targeting_enabled', 'location_targeting_mode', 'presentation_format',
     'minute_cap', 'total_impression_cap', 'per_user_cap',
     'dismiss_cooldown_minutes', 'popup_countdown_seconds',
     'budget_total_paise', 'budget_daily_paise',
@@ -54,12 +54,46 @@ PUBLIC_FIELDS = {
     'ad_type', 'cta_label', 'destination_type', 'destination_value',
     'vendor_id', 'shop_id', 'linked_promotion_id',
     'target_state', 'target_district', 'target_city', 'target_locality', 'target_pincode',
-    'target_radius_km', 'location_targeting_enabled', 'popup_countdown_seconds', 'dismiss_cooldown_minutes',
+    'target_radius_km', 'location_targeting_enabled', 'location_targeting_mode', 'presentation_format', 'popup_countdown_seconds', 'dismiss_cooldown_minutes',
     'minute_cap', 'total_impression_cap', 'per_user_cap',
 }
 _AUDIENCES = {'customer', 'vendor', 'all'}
 _PLACEMENTS = {'home_popup', 'home_banner', 'scrolling_banner', 'banner_carousel'}
 _AD_TYPES = {'greeting', 'announcement', 'shop', 'product', 'area', 'festival', 'promotional'}
+_TARGETING_MODES = {'none', 'pincode', 'district', 'state', 'radius'}
+_PRESENTATION_FORMATS = {'standard', 'compact'}
+_TEXT_ONLY_ALLOWED_TYPES = {'greeting'}
+_DISTRICT_ALIASES = {
+    'chickmagalur': 'chikkamagaluru',
+    'chikmagalur': 'chikkamagaluru',
+    'bangalore': 'bengaluru',
+    'bangalore urban': 'bengaluru urban',
+    'bangalore rural': 'bengaluru rural',
+    'mysore': 'mysuru',
+    'mangalore': 'mangaluru',
+    'belgaum': 'belagavi',
+    'bellary': 'ballari',
+    'shimoga': 'shivamogga',
+    'hubli': 'hubballi',
+    'gulbarga': 'kalaburagi',
+    'bijapur': 'vijayapura',
+    'tumkur': 'tumakuru',
+}
+
+
+def _normalize_district(raw):
+    val = (raw or '').strip().lower()
+    if not val:
+        return ''
+    return _DISTRICT_ALIASES.get(val, val)
+
+
+def _is_image_optional(placement, ad_type, presentation_format):
+    return (
+        placement == 'scrolling_banner'
+        or presentation_format == 'compact'
+        or ad_type in _TEXT_ONLY_ALLOWED_TYPES
+    )
 _DEST_TYPES = {'none', 'shop', 'product', 'promotion', 'route', 'external_url'}
 _ALLOWED_ROUTES = {
     '/customer/home',
@@ -152,7 +186,6 @@ def _content(payload):
         raise KhataError('is_active must be true or false')
     if type(priority) is not int or not 0 <= priority <= 1000:
         raise KhataError('priority must be an integer from 0 to 1000')
-    image = _validate_ad_image_url(payload.get('image_url'))
     audience = (payload.get('target_audience') or 'customer').strip().lower()
     if audience not in _AUDIENCES:
         raise KhataError('target_audience must be customer, vendor, or all')
@@ -162,6 +195,16 @@ def _content(payload):
     ad_type = (payload.get('ad_type') or 'announcement').strip().lower()
     if ad_type not in _AD_TYPES:
         raise KhataError('Unsupported ad_type')
+    presentation_format = (payload.get('presentation_format') or 'standard').strip().lower()
+    if presentation_format not in _PRESENTATION_FORMATS:
+        raise KhataError('presentation_format must be standard or compact')
+    raw_image = payload.get('image_url')
+    if raw_image and str(raw_image).strip():
+        image = _validate_ad_image_url(raw_image)
+    elif _is_image_optional(placement, ad_type, presentation_format):
+        image = None
+    else:
+        raise KhataError('An advertisement image is required')
     dest_type = (payload.get('destination_type') or 'none').strip().lower()
     if dest_type not in _DEST_TYPES:
         raise KhataError('Unsupported destination_type')
@@ -185,6 +228,10 @@ def _content(payload):
     location_targeting_enabled = payload.get('location_targeting_enabled')
     if location_targeting_enabled is not None and type(location_targeting_enabled) is not bool:
         raise KhataError('location_targeting_enabled must be true or false')
+    raw_mode = payload.get('location_targeting_mode')
+    location_targeting_mode = str(raw_mode).strip().lower() if raw_mode not in (None, '') else None
+    if location_targeting_mode is not None and location_targeting_mode not in _TARGETING_MODES:
+        raise KhataError('location_targeting_mode must be none, pincode, district, state, or radius')
 
     is_paused = payload.get('is_paused', False)
     if type(is_paused) is not bool:
@@ -215,6 +262,7 @@ def _content(payload):
         'target_audience': audience,
         'placement': placement,
         'ad_type': ad_type,
+        'presentation_format': presentation_format,
         'cta_label': cta_label,
         'destination_type': dest_type,
         'destination_value': dest_value,
@@ -230,6 +278,7 @@ def _content(payload):
         'target_lng': target_lng,
         'target_radius_km': target_radius_km,
         'location_targeting_enabled': location_targeting_enabled,
+        'location_targeting_mode': location_targeting_mode,
         'minute_cap': _opt_int(payload, 'minute_cap', 1, 100),
         'hourly_cap': _opt_int(payload, 'hourly_cap', 1, 1000),
         'daily_cap': _opt_int(payload, 'daily_cap', 1, 10000),
@@ -269,6 +318,25 @@ def _buckets(now):
 
 
 def _matches_location(ad_value, *, state=None, district=None, city=None, locality=None, pincode=None, lat=None, lng=None):
+    if ad_value.get('location_targeting_enabled') is False:
+        return True
+    mode = (ad_value.get('location_targeting_mode') or '').strip().lower()
+    if mode == 'none':
+        return True
+    if mode == 'pincode':
+        required = (ad_value.get('target_pincode') or '').strip().lower()
+        return bool(required and pincode and pincode.strip().lower() == required)
+    if mode == 'district':
+        req_dist = _normalize_district(ad_value.get('target_district'))
+        if not req_dist or _normalize_district(district) != req_dist:
+            return False
+        req_state = (ad_value.get('target_state') or '').strip().lower()
+        if req_state and (not state or state.strip().lower() != req_state):
+            return False
+        return True
+    if mode == 'state':
+        req_state = (ad_value.get('target_state') or '').strip().lower()
+        return bool(req_state and state and state.strip().lower() == req_state)
     for key, given in (
         ('target_state', state),
         ('target_district', district),
@@ -278,7 +346,10 @@ def _matches_location(ad_value, *, state=None, district=None, city=None, localit
     ):
         required = (ad_value.get(key) or '').strip().lower()
         if required:
-            if not given or given.strip().lower() != required:
+            if key == 'target_district':
+                if not given or _normalize_district(given) != _normalize_district(required):
+                    return False
+            elif not given or given.strip().lower() != required:
                 return False
     radius = ad_value.get('target_radius_km')
     t_lat, t_lng = ad_value.get('target_lat'), ad_value.get('target_lng')
