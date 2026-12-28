@@ -696,6 +696,105 @@ class AdvertisingPlatformTests(unittest.TestCase):
         req_img = self.create(title='Needs Image', placement='home_banner', presentation_format='standard', ad_type='product', image_url=None)
         self.assertEqual(req_img.status_code, 422)
 
+    def test_mode_specific_location_validation_and_stale_field_clearing(self):
+        # PINCODE mode rejects invalid PINs and clears irrelevant fields.
+        self.assertEqual(
+            self.create(title='Bad Pin', location_targeting_enabled=True, location_targeting_mode='pincode', target_pincode='5771').status_code,
+            422,
+        )
+        pin_ok = self.create(
+            title='Valid Pin',
+            location_targeting_enabled=True,
+            location_targeting_mode='pincode',
+            target_pincode='577139',
+            target_state='Karnataka',
+            target_district='Mysuru',
+            target_city='Old City',
+            target_locality='Old Locality',
+            target_lat=13.5,
+            target_lng=75.5,
+            target_radius_km=10,
+        )
+        self.assertEqual(pin_ok.status_code, 201)
+        self.assertEqual(pin_ok.json['target_pincode'], '577139')
+        self.assertIsNone(pin_ok.json['target_state'])
+        self.assertIsNone(pin_ok.json['target_district'])
+        self.assertIsNone(pin_ok.json['target_lat'])
+
+        # DISTRICT mode requires both state and district.
+        self.assertEqual(
+            self.create(title='Missing Dist', location_targeting_enabled=True, location_targeting_mode='district', target_state='Karnataka').status_code,
+            422,
+        )
+        self.assertEqual(
+            self.create(title='Missing State', location_targeting_enabled=True, location_targeting_mode='district', target_district='Mysuru').status_code,
+            422,
+        )
+        dist_ok = self.create(
+            title='Valid Dist',
+            location_targeting_enabled=True,
+            location_targeting_mode='district',
+            target_state='Karnataka',
+            target_district='Chikkamagaluru',
+            target_pincode='577139',
+        )
+        self.assertEqual(dist_ok.status_code, 201)
+        self.assertIsNone(dist_ok.json['target_pincode'])
+
+        # STATE mode requires state and clears district/pincode.
+        self.assertEqual(
+            self.create(title='No State', location_targeting_enabled=True, location_targeting_mode='state').status_code,
+            422,
+        )
+        state_ok = self.create(
+            title='Valid State',
+            location_targeting_enabled=True,
+            location_targeting_mode='state',
+            target_state='Karnataka',
+            target_district='Mysuru',
+            target_pincode='577139',
+        )
+        self.assertEqual(state_ok.status_code, 201)
+        self.assertIsNone(state_ok.json['target_district'])
+        self.assertIsNone(state_ok.json['target_pincode'])
+
+        # RADIUS mode requires lat, lng, and radius_km.
+        self.assertEqual(
+            self.create(title='Incomplete Radius', location_targeting_enabled=True, location_targeting_mode='radius', target_lat=13.5).status_code,
+            422,
+        )
+        rad_ok = self.create(
+            title='Valid Radius',
+            location_targeting_enabled=True,
+            location_targeting_mode='radius',
+            target_lat=13.5,
+            target_lng=75.5,
+            target_radius_km=10,
+            target_state='Karnataka',
+            target_pincode='577139',
+        )
+        self.assertEqual(rad_ok.status_code, 201)
+        self.assertIsNone(rad_ok.json['target_state'])
+        self.assertIsNone(rad_ok.json['target_pincode'])
+
+        # Disabled targeting clears all stale target_* fields.
+        disabled = self.create(
+            title='Disabled Clear',
+            location_targeting_enabled=False,
+            location_targeting_mode='none',
+            target_pincode='577139',
+            target_state='Karnataka',
+            target_district='Mysuru',
+            target_lat=13.5,
+            target_lng=75.5,
+            target_radius_km=10,
+        )
+        self.assertEqual(disabled.status_code, 201)
+        self.assertIsNone(disabled.json['target_pincode'])
+        self.assertIsNone(disabled.json['target_state'])
+        self.assertIsNone(disabled.json['target_district'])
+        self.assertIsNone(disabled.json['target_lat'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -251,6 +251,59 @@ def _content(payload):
                 raise KhataError('distance_pricing_rules values must be non-negative integer paise')
             distance_pricing_rules[str(k)] = v
 
+    target_state = _text(payload.get('target_state'), 'target_state', 80) if payload.get('target_state') else None
+    target_district = _text(payload.get('target_district'), 'target_district', 80) if payload.get('target_district') else None
+    target_city = _text(payload.get('target_city'), 'target_city', 80) if payload.get('target_city') else None
+    target_locality = _text(payload.get('target_locality'), 'target_locality', 120) if payload.get('target_locality') else None
+    target_pincode = _text(payload.get('target_pincode'), 'target_pincode', 12) if payload.get('target_pincode') else None
+
+    if location_targeting_enabled is False or location_targeting_mode == 'none':
+        target_state = None
+        target_district = None
+        target_city = None
+        target_locality = None
+        target_pincode = None
+        target_lat = None
+        target_lng = None
+        target_radius_km = None
+    elif location_targeting_mode == 'pincode':
+        if not target_pincode or not re.fullmatch(r'\d{6}', target_pincode.strip()):
+            raise KhataError('target_pincode must be a valid 6-digit PIN code for pincode targeting')
+        target_state = None
+        target_district = None
+        target_city = None
+        target_locality = None
+        target_lat = None
+        target_lng = None
+        target_radius_km = None
+    elif location_targeting_mode == 'district':
+        if not target_state or not target_district:
+            raise KhataError('target_state and target_district are required for district targeting')
+        target_city = None
+        target_locality = None
+        target_pincode = None
+        target_lat = None
+        target_lng = None
+        target_radius_km = None
+    elif location_targeting_mode == 'state':
+        if not target_state:
+            raise KhataError('target_state is required for state targeting')
+        target_district = None
+        target_city = None
+        target_locality = None
+        target_pincode = None
+        target_lat = None
+        target_lng = None
+        target_radius_km = None
+    elif location_targeting_mode == 'radius':
+        if target_lat is None or target_lng is None or target_radius_km is None:
+            raise KhataError('target_lat, target_lng, and target_radius_km are required for radius targeting')
+        target_state = None
+        target_district = None
+        target_city = None
+        target_locality = None
+        target_pincode = None
+
     return {
         'title': _text(payload.get('title'), 'title', 100, required=True),
         'body': _text(payload.get('body'), 'body', 1000),
@@ -269,11 +322,11 @@ def _content(payload):
         'vendor_id': vendor_id,
         'shop_id': shop_id,
         'linked_promotion_id': linked_promotion_id,
-        'target_state': _text(payload.get('target_state'), 'target_state', 80) if payload.get('target_state') else None,
-        'target_district': _text(payload.get('target_district'), 'target_district', 80) if payload.get('target_district') else None,
-        'target_city': _text(payload.get('target_city'), 'target_city', 80) if payload.get('target_city') else None,
-        'target_locality': _text(payload.get('target_locality'), 'target_locality', 120) if payload.get('target_locality') else None,
-        'target_pincode': _text(payload.get('target_pincode'), 'target_pincode', 12) if payload.get('target_pincode') else None,
+        'target_state': target_state,
+        'target_district': target_district,
+        'target_city': target_city,
+        'target_locality': target_locality,
+        'target_pincode': target_pincode,
         'target_lat': target_lat,
         'target_lng': target_lng,
         'target_radius_km': target_radius_km,
