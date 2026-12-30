@@ -1040,6 +1040,7 @@ def _notify_customers_for_advertisement(ad_id, data):
                 event = {
                     **notification_data(snap.id, 'advertisement', title, body, ad_id, workspace_type=role_name),
                     'advertisement_id': ad_id,
+                    'target_audience': audience,
                     'destination_type': dest_type,
                     'destination_value': dest_value,
                     'shop_id': shop_id,
@@ -1048,6 +1049,33 @@ def _notify_customers_for_advertisement(ad_id, data):
                 }
                 pending_writes.append((notif_ref, event))
                 events.append(event)
+                # Dual-workspace shop owners can browse the Customer workspace
+                # with the same account; persist an inbox copy for Customer too
+                # when an 'all' audience ad is published (without sending a
+                # duplicate push notification).
+                if audience == 'all' and role_name == 'vendor':
+                    cust_notif_ref = doc(NOTIFICATIONS, f'cust_ad_{ad_id}_{revision}_customer_{snap.id}')
+                    if not cust_notif_ref.get().exists:
+                        cust_deep_link = (
+                            dest_value
+                            if dest_type == 'route' and dest_value in _ALLOWED_ROUTES
+                            else (
+                                '/customer/promotions'
+                                if dest_type == 'promotion'
+                                else ('/customer/catalog' if dest_type == 'shop' and dest_value else '/customer/advertisements')
+                            )
+                        )
+                        cust_event = {
+                            **notification_data(snap.id, 'advertisement', title, body, ad_id, workspace_type='customer'),
+                            'advertisement_id': ad_id,
+                            'target_audience': audience,
+                            'destination_type': dest_type,
+                            'destination_value': dest_value,
+                            'shop_id': shop_id,
+                            'deep_link': cust_deep_link,
+                            'image_url': data.get('image_url'),
+                        }
+                        pending_writes.append((cust_notif_ref, cust_event))
                 role_events += 1
                 if role_events >= 200:
                     break

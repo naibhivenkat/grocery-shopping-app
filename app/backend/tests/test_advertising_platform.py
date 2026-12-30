@@ -505,6 +505,16 @@ class AdvertisingPlatformTests(unittest.TestCase):
         self.assertIn(ad_id, [a['uid'] for a in cust_feed.json])
         self.assertIn(ad_id, [a['uid'] for a in vend_feed.json])
 
+        # Vendor account also receives a Customer-workspace inbox copy for 'all'
+        # audience ads, and payloads include target_audience.
+        vend_notif = self.store.data[(storage.NOTIFICATIONS, f'cust_ad_{ad_id}_1_vendor1')]
+        cust_copy = self.store.data[(storage.NOTIFICATIONS, f'cust_ad_{ad_id}_1_customer_vendor1')]
+        self.assertEqual(vend_notif['workspace_type'], 'vendor')
+        self.assertEqual(vend_notif['target_audience'], 'all')
+        self.assertEqual(cust_copy['workspace_type'], 'customer')
+        self.assertEqual(cust_copy['target_audience'], 'all')
+        self.assertEqual(cust_copy['deep_link'], '/customer/advertisements')
+
         # Restricted PIN-code ad filters out wrong PIN and allows matching PIN.
         pin_ad = self.create(
             title='PIN 577139 Only',
