@@ -40,4 +40,5 @@ jobs:
           git --version
 
       - name: Print success message
-        run: echo "SUCCESS: OCI self-hosted runner alllocal-secondary-runner executed verification workflow cleanly."
+        run: |
+          echo "SUCCESS: OCI self-hosted runner alllocal-secondary-runner executed verification workflow cleanly."
