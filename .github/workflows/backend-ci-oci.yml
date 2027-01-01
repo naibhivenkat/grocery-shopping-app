@@ -1,6 +1,12 @@
 name: Backend CI Validation (OCI Self-Hosted)
 
 on:
+  push:
+    branches:
+      - redesign_branch
+    paths:
+      - "app/backend/**"
+      - ".github/workflows/backend-ci-oci.yml"
   workflow_dispatch:
 
 permissions:
