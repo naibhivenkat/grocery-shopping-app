@@ -1,16 +1,6 @@
 name: Backend Deploy (Cloud Run – Artifact Registry)
 
 on:
-  push:
-    branches:
-      - "**"
-    tags:
-      - "v*"
-    paths:
-      - "app/backend/**"
-      - "Dockerfile"
-      - ".dockerignore"
-      - ".github/workflows/backend-deploy.yml"
   workflow_dispatch:
     inputs:
       cleanup_dry_run:

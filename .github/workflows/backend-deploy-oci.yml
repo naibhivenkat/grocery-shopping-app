@@ -1,6 +1,12 @@
 name: Backend Deploy (OCI Self-Hosted -> Cloud Run)
 
 on:
+  workflow_run:
+    workflows: ["Backend CI Validation (OCI Self-Hosted)"]
+    types:
+      - completed
+    branches:
+      - redesign_branch
   workflow_dispatch:
     inputs:
       cleanup_dry_run:
@@ -29,18 +35,42 @@ env:
 jobs:
   deploy:
     name: Validate & Deploy Backend (OCI -> Cloud Run)
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_branch == 'redesign_branch'
+      )
     runs-on: [self-hosted, Linux, X64, alllocal-lightweight]
     timeout-minutes: 30
+    env:
+      DEPLOY_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
 
     steps:
       - name: Verify target branch is redesign_branch
         run: |
           set -euo pipefail
-          if [ "${GITHUB_REF}" != "refs/heads/redesign_branch" ]; then
-            echo "::error::OCI production deployment is restricted to redesign_branch (got ${GITHUB_REF})."
-            exit 1
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_run" ]; then
+            HEAD_BRANCH="${{ github.event.workflow_run.head_branch }}"
+            CI_CONCLUSION="${{ github.event.workflow_run.conclusion }}"
+            if [ "${HEAD_BRANCH}" != "redesign_branch" ]; then
+              echo "::error::OCI production deployment is restricted to redesign_branch (got ${HEAD_BRANCH})."
+              exit 1
+            fi
+            if [ "${CI_CONCLUSION}" != "success" ]; then
+              echo "::error::Refusing to deploy because OCI CI conclusion was ${CI_CONCLUSION}."
+              exit 1
+            fi
+            echo "Verified successful OCI CI run on redesign_branch (${DEPLOY_SHA})"
+          else
+            if [ "${GITHUB_REF}" != "refs/heads/redesign_branch" ]; then
+              echo "::error::OCI production deployment is restricted to redesign_branch (got ${GITHUB_REF})."
+              exit 1
+            fi
+            echo "Target branch verified: ${GITHUB_REF} (${DEPLOY_SHA})"
           fi
-          echo "Target branch verified: ${GITHUB_REF} (${GITHUB_SHA})"
 
       - name: Record initial resources and check capacity
         run: |
@@ -60,6 +90,8 @@ jobs:
 
       - name: Checkout source
         uses: actions/checkout@v4
+        with:
+          ref: ${{ env.DEPLOY_SHA }}
 
       - name: Check Python 3.11 and required CLI prerequisites
         run: |
@@ -204,17 +236,17 @@ jobs:
         run: |
           set -euo pipefail
           IMAGE_BASE="${{ env.REGION }}-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/${{ env.REPOSITORY }}/${{ env.IMAGE_NAME }}"
-          gcloud builds submit app/backend --tag "$IMAGE_BASE:${GITHUB_SHA}"
+          gcloud builds submit app/backend --tag "$IMAGE_BASE:${DEPLOY_SHA}"
 
       - name: Deploy to Cloud Run
         run: |
           set -euo pipefail
           gcloud run deploy ${{ env.SERVICE_NAME }} \
-            --image=${{ env.REGION }}-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/${{ env.REPOSITORY }}/${{ env.IMAGE_NAME }}:${{ github.sha }} \
+            --image=${{ env.REGION }}-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/${{ env.REPOSITORY }}/${{ env.IMAGE_NAME }}:${{ env.DEPLOY_SHA }} \
             --region=${{ env.REGION }} \
             --allow-unauthenticated \
             --port=8080 \
-            --update-env-vars=FLASK_ENV=production,ENABLE_LEGACY_ROUTES=0,FIREBASE_STORAGE_BUCKET=groceryapp-fe2ec.firebasestorage.app,BACKEND_RELEASE=${{ github.sha }} \
+            --update-env-vars=FLASK_ENV=production,ENABLE_LEGACY_ROUTES=0,FIREBASE_STORAGE_BUCKET=groceryapp-fe2ec.firebasestorage.app,BACKEND_RELEASE=${{ env.DEPLOY_SHA }} \
             --update-secrets=FIREBASE_CREDENTIALS_JSON=FIREBASE_CREDENTIALS_JSON:latest,SENDINBLUE_API_KEY=SENDINBLUE_API_KEY:latest,FROM_EMAIL=FROM_EMAIL:latest,JWT_SECRET=JWT_SECRET:latest,RAZORPAY_KEY_ID=RAZORPAY_KEY_ID:latest,RAZORPAY_KEY_SECRET=RAZORPAY_KEY_SECRET:latest,RAZORPAY_WEBHOOK_SECRET=RAZORPAY_WEBHOOK_SECRET:latest,WEBHOOK_SECRET=WEBHOOK_SECRET:latest
 
       - name: Wait for deployment
@@ -234,7 +266,7 @@ jobs:
           python app/backend/scripts/verify_deployed.py \
             --base-url "$SERVICE_URL" \
             --phase release \
-            --expected-release "$GITHUB_SHA" \
+            --expected-release "$DEPLOY_SHA" \
             --play-rtdn-state "$PLAY_RTDN_EXPECTED_STATE"
 
       - name: Get deployed revision and digest
@@ -258,7 +290,7 @@ jobs:
           REPO: ${{ env.REPOSITORY }}
           IMAGE_NAME: ${{ env.IMAGE_NAME }}
           SERVICE_NAME: ${{ env.SERVICE_NAME }}
-          CURRENT_SHA: ${{ github.sha }}
+          CURRENT_SHA: ${{ env.DEPLOY_SHA }}
           DEPLOYED_DIGEST: ${{ env.DEPLOYED_DIGEST }}
           CLEANUP_DRY_RUN: ${{ inputs.cleanup_dry_run }}
         run: |
