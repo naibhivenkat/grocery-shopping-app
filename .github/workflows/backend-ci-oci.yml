@@ -1,0 +1,101 @@
+name: Backend CI Validation (OCI Self-Hosted)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-oci-ci
+  cancel-in-progress: false
+
+env:
+  PIP_CACHE_DIR: /home/ubuntu/.cache/pip
+
+jobs:
+  validate:
+    name: Validate Backend (Python 3.11 on OCI)
+    runs-on: [self-hosted, Linux, X64, alllocal-lightweight]
+    timeout-minutes: 15
+
+    steps:
+      - name: Record initial resources and check capacity
+        run: |
+          set -euo pipefail
+          echo "START_TS=$(date +%s)" >> "$GITHUB_ENV"
+          echo "=== Initial Resource Snapshot ==="
+          hostname
+          nproc
+          free -h
+          swapon --show || true
+          df -h /
+          AVAIL_GB=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
+          if [ "${AVAIL_GB:-0}" -lt 4 ]; then
+            echo "::error::Insufficient free disk space (${AVAIL_GB} GiB < 4 GiB)."
+            exit 1
+          fi
+
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Check Python 3.11 prerequisite
+        run: |
+          set -euo pipefail
+          if ! command -v python3.11 >/dev/null 2>&1; then
+            echo "::error::python3.11 is not installed on this OCI runner. Install python3.11 and python3.11-venv before running this workflow."
+            exit 1
+          fi
+          python3.11 --version
+          if ! python3.11 -c "import venv" >/dev/null 2>&1; then
+            echo "::error::python3.11-venv is not installed on this OCI runner."
+            exit 1
+          fi
+
+      - name: Prepare isolated Python 3.11 virtual environment and install dependencies
+        working-directory: app/backend
+        run: |
+          set -euo pipefail
+          mkdir -p "$PIP_CACHE_DIR"
+          VENV_DIR="/home/ubuntu/.cache/alllocal-backend-venv-py311"
+          REQ_HASH="$(sha256sum requirements.txt | awk '{print $1}')"
+          HASH_FILE="$VENV_DIR/.requirements.sha256"
+
+          if [ ! -x "$VENV_DIR/bin/python" ] || [ ! -f "$HASH_FILE" ] || [ "$(cat "$HASH_FILE")" != "$REQ_HASH" ]; then
+            echo "Creating/refreshing isolated virtual environment for requirements hash ${REQ_HASH:0:12}..."
+            rm -rf "$VENV_DIR"
+            python3.11 -m venv "$VENV_DIR"
+            "$VENV_DIR/bin/python" -m pip install --upgrade pip --no-input
+            "$VENV_DIR/bin/python" -m pip install -r requirements.txt --no-input
+            echo "$REQ_HASH" > "$HASH_FILE"
+          else
+            echo "Reusing up-to-date virtual environment for requirements hash ${REQ_HASH:0:12}."
+          fi
+
+          echo "$VENV_DIR/bin" >> "$GITHUB_PATH"
+
+      - name: Run backend unit tests
+        working-directory: app/backend
+        run: |
+          set -euo pipefail
+          python -m unittest discover -s tests -v
+
+      - name: Run backend bytecode compilation check
+        working-directory: app/backend
+        run: |
+          set -euo pipefail
+          python -m compileall -q main.py auth_utils.py routes tests
+
+      - name: Record final resources, duration, and summary
+        if: always()
+        run: |
+          set -euo pipefail
+          END_TS=$(date +%s)
+          ELAPSED=$((END_TS - ${START_TS:-$END_TS}))
+          echo "=== Final Resource Snapshot ==="
+          free -h
+          df -h /
+          echo "Total duration: ${ELAPSED}s"
+          if [ "${{ job.status }}" = "success" ]; then
+            echo "SUCCESS: Isolated OCI backend validation completed in ${ELAPSED}s."
+          fi
