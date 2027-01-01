@@ -1,0 +1,43 @@
+name: OCI Self-Hosted Runner Verification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oci-runner-test
+  cancel-in-progress: false
+
+jobs:
+  verify-runner:
+    name: Verify OCI Lightweight Runner
+    runs-on: [self-hosted, Linux, X64, alllocal-lightweight]
+    timeout-minutes: 5
+
+    steps:
+      - name: Print hostname and OS information
+        run: |
+          echo "Hostname: $(hostname)"
+          cat /etc/os-release || uname -a
+
+      - name: Verify architecture
+        run: uname -m
+
+      - name: Display CPU count
+        run: nproc
+
+      - name: Display RAM and swap
+        run: free -h
+
+      - name: Display disk capacity
+        run: df -h /
+
+      - name: Verify Python and Git versions
+        run: |
+          python3 --version
+          git --version
+
+      - name: Print success message
+        run: echo "SUCCESS: OCI self-hosted runner alllocal-secondary-runner executed verification workflow cleanly."
