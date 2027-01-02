@@ -24,9 +24,11 @@ concurrency:
 
 env:
   API_HEALTH_URL: https://api.alllocal.in/health
+  API_FEATURES_URL: https://api.alllocal.in/features
   REMOTE_REPO: /opt/alllocal/backend
   REMOTE_VENV: /opt/alllocal/venvs/backend
   REMOTE_ENV_FILE: /opt/alllocal/secrets/backend.env
+  REMOTE_RELEASE_FILE: /opt/alllocal/release.env
   REMOTE_SA_FILE: /opt/alllocal/secrets/firebase-service-account.json
   REMOTE_GUNICORN_CONF: /opt/alllocal/gunicorn.conf.py
   SYSTEMD_SERVICE: alllocal-backend.service
@@ -137,9 +139,11 @@ jobs:
           OCI_USER: ${{ secrets.OCI_USER }}
           DEPLOY_SHA: ${{ steps.resolve.outputs.deploy_sha }}
           API_HEALTH_URL: ${{ env.API_HEALTH_URL }}
+          API_FEATURES_URL: ${{ env.API_FEATURES_URL }}
           REMOTE_REPO: ${{ env.REMOTE_REPO }}
           REMOTE_VENV: ${{ env.REMOTE_VENV }}
           REMOTE_ENV_FILE: ${{ env.REMOTE_ENV_FILE }}
+          REMOTE_RELEASE_FILE: ${{ env.REMOTE_RELEASE_FILE }}
           REMOTE_SA_FILE: ${{ env.REMOTE_SA_FILE }}
           REMOTE_GUNICORN_CONF: ${{ env.REMOTE_GUNICORN_CONF }}
           SYSTEMD_SERVICE: ${{ env.SYSTEMD_SERVICE }}
@@ -161,7 +165,9 @@ jobs:
               "$REMOTE_SA_FILE" \
               "$REMOTE_GUNICORN_CONF" \
               "$SYSTEMD_SERVICE" \
-              "$API_HEALTH_URL" <<'REMOTE_EOF'
+              "$API_HEALTH_URL" \
+              "$API_FEATURES_URL" \
+              "$REMOTE_RELEASE_FILE" <<'REMOTE_EOF'
           set -euo pipefail
 
           DEPLOY_SHA="$1"
@@ -172,6 +178,8 @@ jobs:
           REMOTE_GUNICORN_CONF="$6"
           SYSTEMD_SERVICE="$7"
           API_HEALTH_URL="$8"
+          API_FEATURES_URL="$9"
+          REMOTE_RELEASE_FILE="${10}"
 
           echo "=== 1. Verify production paths ==="
           test -d "$REMOTE_REPO/.git"
@@ -200,27 +208,52 @@ jobs:
           echo "Rollback reference PREV_SHA=$PREV_SHA"
           echo "Target DEPLOY_SHA=$DEPLOY_SHA"
 
+          write_release_env() {
+            local target_sha="$1"
+            local release_dir tmp_file
+            release_dir="$(dirname "$REMOTE_RELEASE_FILE")"
+            tmp_file="$(mktemp "${release_dir}/.release.env.tmp.XXXXXX")" || return 1
+            if ! printf 'BACKEND_RELEASE=%s\n' "$target_sha" > "$tmp_file"; then
+              rm -f "$tmp_file" || true
+              return 1
+            fi
+            if ! chmod 644 "$tmp_file" || ! mv -f "$tmp_file" "$REMOTE_RELEASE_FILE"; then
+              rm -f "$tmp_file" || true
+              return 1
+            fi
+            test "$(cat "$REMOTE_RELEASE_FILE" 2>/dev/null || true)" = "BACKEND_RELEASE=${target_sha}"
+          }
+
           check_health() {
+            local expected_sha="$1"
             for attempt in 1 2 3 4 5 6; do
               if systemctl is-active --quiet "$SYSTEMD_SERVICE"; then
                 HTTP_AND_BODY="$(curl -sS --max-time 10 -w "\n%{http_code}" "$API_HEALTH_URL" 2>/dev/null || true)"
                 HTTP_CODE="$(printf '%s' "$HTTP_AND_BODY" | tail -n 1)"
                 BODY="$(printf '%s' "$HTTP_AND_BODY" | sed '$d')"
                 if [ "$HTTP_CODE" = "200" ] && printf '%s' "$BODY" | python3 -c 'import json, sys; d=json.load(sys.stdin); assert isinstance(d, dict) and d.get("status") == "healthy"' 2>/dev/null; then
-                  echo "Health check passed on attempt $attempt (HTTP 200, status=healthy)"
-                  return 0
+                  FEAT_AND_BODY="$(curl -sS --max-time 10 -w "\n%{http_code}" "$API_FEATURES_URL" 2>/dev/null || true)"
+                  FEAT_CODE="$(printf '%s' "$FEAT_AND_BODY" | tail -n 1)"
+                  FEAT_BODY="$(printf '%s' "$FEAT_AND_BODY" | sed '$d')"
+                  if [ "$FEAT_CODE" = "200" ] && printf '%s' "$FEAT_BODY" | EXPECTED_SHA="$expected_sha" python3 -c 'import json, os, sys; d=json.load(sys.stdin); assert isinstance(d, dict) and d.get("release") == os.environ["EXPECTED_SHA"]' 2>/dev/null; then
+                    echo "Health & release check passed on attempt $attempt (HTTP 200, status=healthy, release=$expected_sha)"
+                    return 0
+                  fi
                 fi
               fi
-              echo "Health check attempt $attempt failed; waiting 5s..."
+              echo "Health/release check attempt $attempt failed; waiting 5s..."
               sleep 5
             done
             return 1
           }
 
           if [ "$PREV_SHA" = "$DEPLOY_SHA" ]; then
-            echo "Target commit is already checked out; verifying service and health only."
-            check_health
-            echo "Already deployed and healthy."
+            echo "Target commit is already checked out; verifying service, health, and release SHA."
+            if ! check_health "$DEPLOY_SHA"; then
+              echo "::error::Service unhealthy or /features release mismatch for $DEPLOY_SHA."
+              exit 1
+            fi
+            echo "Already deployed, healthy, and release metadata matches."
             exit 0
           fi
 
@@ -274,9 +307,17 @@ jobs:
               echo "::error::Git rollback checkout to $PREV_SHA failed."
             fi
 
-            if [ "$VENV_RESTORE_OK" = "1" ] && [ "$GIT_RESTORE_OK" = "1" ]; then
+            RELEASE_RESTORE_OK=0
+            if write_release_env "$PREV_SHA"; then
+              RELEASE_RESTORE_OK=1
+              echo "Release metadata restored to BACKEND_RELEASE=$PREV_SHA"
+            else
+              echo "::error::Failed to restore release metadata file $REMOTE_RELEASE_FILE to $PREV_SHA"
+            fi
+
+            if [ "$VENV_RESTORE_OK" = "1" ] && [ "$GIT_RESTORE_OK" = "1" ] && [ "$RELEASE_RESTORE_OK" = "1" ]; then
               if sudo systemctl restart "$SYSTEMD_SERVICE"; then
-                if check_health; then
+                if check_health "$PREV_SHA"; then
                   if [ -d "${REMOTE_VENV}.failed" ]; then
                     if rm -rf "${REMOTE_VENV}.failed"; then
                       echo "Removed ${REMOTE_VENV}.failed after verified rollback health check."
@@ -286,13 +327,13 @@ jobs:
                   fi
                   echo "ROLLBACK_OK: Restored and verified previous commit $PREV_SHA"
                 else
-                  echo "::error::ROLLBACK_FAILED: Service restarted but failed health check after restoring $PREV_SHA; preserved recovery directories for manual inspection."
+                  echo "::error::ROLLBACK_FAILED: Service restarted but failed health/release check after restoring $PREV_SHA; preserved recovery directories for manual inspection."
                 fi
               else
                 echo "::error::ROLLBACK_FAILED: Failed to restart $SYSTEMD_SERVICE after restoring $PREV_SHA; preserved recovery directories for manual inspection."
               fi
             else
-              echo "::error::ROLLBACK_FAILED: Incomplete restoration (VENV_RESTORE_OK=$VENV_RESTORE_OK, GIT_RESTORE_OK=$GIT_RESTORE_OK); skipping restart and preserving recovery directories for manual inspection."
+              echo "::error::ROLLBACK_FAILED: Incomplete restoration (VENV_RESTORE_OK=$VENV_RESTORE_OK, GIT_RESTORE_OK=$GIT_RESTORE_OK, RELEASE_RESTORE_OK=$RELEASE_RESTORE_OK); skipping restart and preserving recovery directories for manual inspection."
             fi
             exit 1
           }
@@ -343,11 +384,14 @@ jobs:
             "$REMOTE_VENV/bin/python" -c "import main; assert main.app is not None; print('IMPORT_OK')"
           ) || rollback
 
-          echo "=== 7. Restart systemd service ==="
+          echo "=== 7. Update release metadata atomically (backend.env untouched) ==="
+          write_release_env "$DEPLOY_SHA" || rollback
+
+          echo "=== 8. Restart systemd service ==="
           sudo systemctl restart "$SYSTEMD_SERVICE" || rollback
 
-          echo "=== 8. Verify systemd & public health endpoint ==="
-          if ! check_health; then
+          echo "=== 9. Verify systemd, /health, and /features release SHA ==="
+          if ! check_health "$DEPLOY_SHA"; then
             rollback
           fi
 
