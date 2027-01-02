@@ -1,12 +1,9 @@
+# MANUAL-ONLY LEGACY GCP CLOUD RUN DEPLOYMENT WORKFLOW.
+# Automatic workflow_run deployment is disabled while GCP billing is disabled.
+# Trigger manually via workflow_dispatch only if Cloud Run deployment is explicitly intended.
 name: Backend Deploy (OCI Self-Hosted -> Cloud Run)
 
 on:
-  workflow_run:
-    workflows: ["Backend CI Validation (OCI Self-Hosted)"]
-    types:
-      - completed
-    branches:
-      - redesign_branch
   workflow_dispatch:
     inputs:
       cleanup_dry_run:
