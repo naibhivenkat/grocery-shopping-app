@@ -1,0 +1,368 @@
+name: Backend Deploy (OCI Production VM)
+
+on:
+  workflow_run:
+    workflows: ["Backend CI Validation (OCI Self-Hosted)"]
+    types:
+      - completed
+    branches:
+      - redesign_branch
+  workflow_dispatch:
+    inputs:
+      commit_sha:
+        description: "Exact 40-char commit SHA on redesign_branch that passed backend CI (leave empty for current HEAD)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: backend-deploy-oci-production
+  cancel-in-progress: false
+
+env:
+  API_HEALTH_URL: https://api.alllocal.in/health
+  REMOTE_REPO: /opt/alllocal/backend
+  REMOTE_VENV: /opt/alllocal/venvs/backend
+  REMOTE_ENV_FILE: /opt/alllocal/secrets/backend.env
+  REMOTE_SA_FILE: /opt/alllocal/secrets/firebase-service-account.json
+  REMOTE_GUNICORN_CONF: /opt/alllocal/gunicorn.conf.py
+  SYSTEMD_SERVICE: alllocal-backend.service
+
+jobs:
+  deploy:
+    name: Deploy Verified Commit to OCI Production VM
+    if: >-
+      (
+        github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_branch == 'redesign_branch'
+      ) ||
+      (
+        github.event_name == 'workflow_dispatch' &&
+        github.ref == 'refs/heads/redesign_branch'
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Resolve and validate exact CI-tested commit SHA
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          WR_SHA: ${{ github.event.workflow_run.head_sha }}
+          WR_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          WR_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          INPUT_SHA: ${{ inputs.commit_sha }}
+          FALLBACK_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, urllib.request
+
+          event = os.environ["EVENT_NAME"]
+          if event == "workflow_run":
+              sha = os.environ.get("WR_SHA", "").strip()
+              branch = os.environ.get("WR_BRANCH", "").strip()
+              conclusion = os.environ.get("WR_CONCLUSION", "").strip()
+              if branch != "redesign_branch" or conclusion != "success":
+                  raise SystemExit(f"Refusing to deploy: branch={branch!r}, conclusion={conclusion!r}")
+          else:
+              sha = (os.environ.get("INPUT_SHA") or os.environ.get("FALLBACK_SHA") or "").strip()
+              if not re.fullmatch(r"[0-9a-f]{40}", sha):
+                  raise SystemExit(f"Invalid commit SHA (must be 40 lowercase hex chars): {sha!r}")
+              # Fail closed: verify a successful Backend CI run exists for this exact SHA.
+              url = f"https://api.github.com/repos/{os.environ['REPO']}/actions/runs?head_sha={sha}&per_page=30"
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  data = json.loads(resp.read().decode("utf-8"))
+              passed = any(
+                  r.get("name") == "Backend CI Validation (OCI Self-Hosted)"
+                  and r.get("head_branch") == "redesign_branch"
+                  and r.get("status") == "completed"
+                  and r.get("conclusion") == "success"
+                  for r in data.get("workflow_runs", [])
+              )
+              if not passed:
+                  raise SystemExit(f"Refusing to deploy {sha}: no successful Backend CI run found on redesign_branch.")
+
+          if not re.fullmatch(r"[0-9a-f]{40}", sha):
+              raise SystemExit(f"Resolved SHA is invalid: {sha!r}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"deploy_sha={sha}\n")
+          print(f"Verified deploy SHA: {sha}")
+          PY
+
+      - name: Verify required OCI SSH secrets are configured
+        env:
+          HAS_HOST: ${{ secrets.OCI_HOST != '' }}
+          HAS_USER: ${{ secrets.OCI_USER != '' }}
+          HAS_KEY: ${{ secrets.OCI_SSH_PRIVATE_KEY != '' }}
+          HAS_KNOWN_HOSTS: ${{ secrets.OCI_SSH_KNOWN_HOSTS != '' }}
+        run: |
+          set -euo pipefail
+          for name in HAS_HOST HAS_USER HAS_KEY HAS_KNOWN_HOSTS; do
+            if [ "${!name}" != "true" ]; then
+              echo "::error::Required GitHub secret missing for ${name#HAS_} (expected OCI_HOST, OCI_USER, OCI_SSH_PRIVATE_KEY, OCI_SSH_KNOWN_HOSTS)."
+              exit 1
+            fi
+          done
+          echo "All required OCI SSH secret names are configured."
+
+      - name: Configure strict SSH client
+        env:
+          OCI_SSH_PRIVATE_KEY: ${{ secrets.OCI_SSH_PRIVATE_KEY }}
+          OCI_SSH_KNOWN_HOSTS: ${{ secrets.OCI_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          install -m 700 -d "$HOME/.ssh"
+          printf '%s\n' "$OCI_SSH_PRIVATE_KEY" > "$HOME/.ssh/oci_deploy_key"
+          printf '%s\n' "$OCI_SSH_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/oci_deploy_key" "$HOME/.ssh/known_hosts"
+
+      - name: Deploy verified commit to OCI VM with automatic rollback
+        env:
+          OCI_HOST: ${{ secrets.OCI_HOST }}
+          OCI_USER: ${{ secrets.OCI_USER }}
+          DEPLOY_SHA: ${{ steps.resolve.outputs.deploy_sha }}
+          API_HEALTH_URL: ${{ env.API_HEALTH_URL }}
+          REMOTE_REPO: ${{ env.REMOTE_REPO }}
+          REMOTE_VENV: ${{ env.REMOTE_VENV }}
+          REMOTE_ENV_FILE: ${{ env.REMOTE_ENV_FILE }}
+          REMOTE_SA_FILE: ${{ env.REMOTE_SA_FILE }}
+          REMOTE_GUNICORN_CONF: ${{ env.REMOTE_GUNICORN_CONF }}
+          SYSTEMD_SERVICE: ${{ env.SYSTEMD_SERVICE }}
+        run: |
+          set -euo pipefail
+
+          ssh \
+            -i "$HOME/.ssh/oci_deploy_key" \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o BatchMode=yes \
+            -o ConnectTimeout=15 \
+            "${OCI_USER}@${OCI_HOST}" \
+            bash -s -- \
+              "$DEPLOY_SHA" \
+              "$REMOTE_REPO" \
+              "$REMOTE_VENV" \
+              "$REMOTE_ENV_FILE" \
+              "$REMOTE_SA_FILE" \
+              "$REMOTE_GUNICORN_CONF" \
+              "$SYSTEMD_SERVICE" \
+              "$API_HEALTH_URL" <<'REMOTE_EOF'
+          set -euo pipefail
+
+          DEPLOY_SHA="$1"
+          REMOTE_REPO="$2"
+          REMOTE_VENV="$3"
+          REMOTE_ENV_FILE="$4"
+          REMOTE_SA_FILE="$5"
+          REMOTE_GUNICORN_CONF="$6"
+          SYSTEMD_SERVICE="$7"
+          API_HEALTH_URL="$8"
+
+          echo "=== 1. Verify production paths ==="
+          test -d "$REMOTE_REPO/.git"
+          test -x "$REMOTE_VENV/bin/python"
+          test -x "$REMOTE_VENV/bin/gunicorn"
+          test -f "$REMOTE_ENV_FILE"
+          test -f "$REMOTE_SA_FILE"
+          test -f "$REMOTE_GUNICORN_CONF"
+          systemctl cat "$SYSTEMD_SERVICE" >/dev/null
+
+          echo "=== 2. Verify clean production working tree and no stale venv backups ==="
+          if [ -n "$(git -C "$REMOTE_REPO" status --porcelain)" ]; then
+            echo "ERROR: Remote working tree at $REMOTE_REPO is dirty. Refusing to deploy."
+            git -C "$REMOTE_REPO" status --short
+            exit 1
+          fi
+          if [ -e "${REMOTE_VENV}.prev" ] || [ -L "${REMOTE_VENV}.prev" ] || [ -e "${REMOTE_VENV}.failed" ] || [ -L "${REMOTE_VENV}.failed" ]; then
+            echo "::error::Stale virtualenv recovery path detected (${REMOTE_VENV}.prev or .failed). Aborting safely for manual inspection."
+            exit 1
+          fi
+
+          PREV_SHA="$(git -C "$REMOTE_REPO" rev-parse HEAD)"
+          VENV_BACKUP=0
+          DEPLOY_STARTED=0
+          ROLLING_BACK=0
+          echo "Rollback reference PREV_SHA=$PREV_SHA"
+          echo "Target DEPLOY_SHA=$DEPLOY_SHA"
+
+          check_health() {
+            for attempt in 1 2 3 4 5 6; do
+              if systemctl is-active --quiet "$SYSTEMD_SERVICE"; then
+                HTTP_AND_BODY="$(curl -sS --max-time 10 -w "\n%{http_code}" "$API_HEALTH_URL" 2>/dev/null || true)"
+                HTTP_CODE="$(printf '%s' "$HTTP_AND_BODY" | tail -n 1)"
+                BODY="$(printf '%s' "$HTTP_AND_BODY" | sed '$d')"
+                if [ "$HTTP_CODE" = "200" ] && printf '%s' "$BODY" | python3 -c 'import json, sys; d=json.load(sys.stdin); assert isinstance(d, dict) and d.get("status") == "healthy"' 2>/dev/null; then
+                  echo "Health check passed on attempt $attempt (HTTP 200, status=healthy)"
+                  return 0
+                fi
+              fi
+              echo "Health check attempt $attempt failed; waiting 5s..."
+              sleep 5
+            done
+            return 1
+          }
+
+          if [ "$PREV_SHA" = "$DEPLOY_SHA" ]; then
+            echo "Target commit is already checked out; verifying service and health only."
+            check_health
+            echo "Already deployed and healthy."
+            exit 0
+          fi
+
+          rollback() {
+            if [ "$ROLLING_BACK" = "1" ]; then
+              return 1
+            fi
+            ROLLING_BACK=1
+            trap - INT TERM
+            echo "::error::Deployment failed; initiating rollback to $PREV_SHA"
+
+            VENV_RESTORE_OK=1
+            if [ "$VENV_BACKUP" = "1" ]; then
+              VENV_RESTORE_OK=0
+              if [ -d "${REMOTE_VENV}.prev" ]; then
+                echo "Restoring previous virtualenv snapshot from ${REMOTE_VENV}.prev"
+                if mv "$REMOTE_VENV" "${REMOTE_VENV}.failed"; then
+                  if mv "${REMOTE_VENV}.prev" "$REMOTE_VENV"; then
+                    if [ -x "$REMOTE_VENV/bin/python" ] && [ -x "$REMOTE_VENV/bin/gunicorn" ]; then
+                      VENV_RESTORE_OK=1
+                      echo "Previous virtualenv restored and validated; keeping ${REMOTE_VENV}.failed until health verification passes."
+                    else
+                      echo "::error::Restored virtualenv failed executable validation (bin/python or bin/gunicorn missing/non-executable)."
+                    fi
+                  else
+                    echo "::error::Failed to move ${REMOTE_VENV}.prev into ${REMOTE_VENV}; attempting to restore ${REMOTE_VENV}.failed"
+                    if mv "${REMOTE_VENV}.failed" "$REMOTE_VENV"; then
+                      echo "Recovered original ${REMOTE_VENV} from ${REMOTE_VENV}.failed (may contain partial dependency changes)."
+                    else
+                      echo "::error::CRITICAL: Could not restore ${REMOTE_VENV} from .prev or .failed; manual intervention required."
+                    fi
+                  fi
+                else
+                  echo "::error::Failed to move ${REMOTE_VENV} to ${REMOTE_VENV}.failed; leaving .prev untouched for manual inspection."
+                fi
+              else
+                echo "::error::Virtualenv backup ${REMOTE_VENV}.prev is missing or inaccessible; cannot restore previous dependencies."
+              fi
+            fi
+
+            GIT_RESTORE_OK=0
+            if git -C "$REMOTE_REPO" checkout --detach "$PREV_SHA"; then
+              ACTUAL_HEAD="$(git -C "$REMOTE_REPO" rev-parse HEAD 2>/dev/null || true)"
+              if [ "$ACTUAL_HEAD" = "$PREV_SHA" ]; then
+                GIT_RESTORE_OK=1
+                echo "Git rollback verified at HEAD=$ACTUAL_HEAD"
+              else
+                echo "::error::Git rollback HEAD mismatch: expected $PREV_SHA, got ${ACTUAL_HEAD:-unknown}"
+              fi
+            else
+              echo "::error::Git rollback checkout to $PREV_SHA failed."
+            fi
+
+            if [ "$VENV_RESTORE_OK" = "1" ] && [ "$GIT_RESTORE_OK" = "1" ]; then
+              if sudo systemctl restart "$SYSTEMD_SERVICE"; then
+                if check_health; then
+                  if [ -d "${REMOTE_VENV}.failed" ]; then
+                    if rm -rf "${REMOTE_VENV}.failed"; then
+                      echo "Removed ${REMOTE_VENV}.failed after verified rollback health check."
+                    else
+                      echo "::warning::Rollback succeeded, but failed to remove stale ${REMOTE_VENV}.failed; manual cleanup required."
+                    fi
+                  fi
+                  echo "ROLLBACK_OK: Restored and verified previous commit $PREV_SHA"
+                else
+                  echo "::error::ROLLBACK_FAILED: Service restarted but failed health check after restoring $PREV_SHA; preserved recovery directories for manual inspection."
+                fi
+              else
+                echo "::error::ROLLBACK_FAILED: Failed to restart $SYSTEMD_SERVICE after restoring $PREV_SHA; preserved recovery directories for manual inspection."
+              fi
+            else
+              echo "::error::ROLLBACK_FAILED: Incomplete restoration (VENV_RESTORE_OK=$VENV_RESTORE_OK, GIT_RESTORE_OK=$GIT_RESTORE_OK); skipping restart and preserving recovery directories for manual inspection."
+            fi
+            exit 1
+          }
+
+          # Best-effort signal handling for graceful cancellation.
+          # Note: SIGKILL, VM shutdown, and abrupt network loss cannot be trapped.
+          on_signal() {
+            echo "::warning::Received signal $1 during deployment."
+            if [ "$DEPLOY_STARTED" = "1" ]; then
+              rollback
+            fi
+            exit 1
+          }
+          trap 'on_signal INT' INT
+          trap 'on_signal TERM' TERM
+
+          echo "=== 3. Fetch exact target commit and verify redesign_branch ancestry ==="
+          git -C "$REMOTE_REPO" fetch --no-tags origin redesign_branch
+          git -C "$REMOTE_REPO" cat-file -e "${DEPLOY_SHA}^{commit}"
+          git -C "$REMOTE_REPO" merge-base --is-ancestor "$DEPLOY_SHA" origin/redesign_branch || {
+            echo "::error::Target commit $DEPLOY_SHA is not an ancestor of origin/redesign_branch."
+            exit 1
+          }
+
+          OLD_REQ_HASH="$(sha256sum "$REMOTE_REPO/app/backend/requirements.txt" | awk '{print $1}')"
+
+          echo "=== 4. Checkout exact approved commit ==="
+          DEPLOY_STARTED=1
+          git -C "$REMOTE_REPO" checkout --detach "$DEPLOY_SHA" || rollback
+
+          NEW_REQ_HASH="$(sha256sum "$REMOTE_REPO/app/backend/requirements.txt" | awk '{print $1}')"
+          if [ "$OLD_REQ_HASH" != "$NEW_REQ_HASH" ]; then
+            echo "=== 5. requirements.txt changed; snapshotting venv and updating dependencies ==="
+            cp -a "$REMOTE_VENV" "${REMOTE_VENV}.prev" || rollback
+            VENV_BACKUP=1
+            "$REMOTE_VENV/bin/pip" install --no-input -r "$REMOTE_REPO/app/backend/requirements.txt" || rollback
+          else
+            echo "=== 5. requirements.txt unchanged; skipping pip install ==="
+          fi
+
+          echo "=== 6. Safe application import check (no secret values printed) ==="
+          (
+            cd "$REMOTE_REPO/app/backend"
+            set -a
+            # shellcheck disable=SC1090
+            source "$REMOTE_ENV_FILE"
+            set +a
+            "$REMOTE_VENV/bin/python" -c "import main; assert main.app is not None; print('IMPORT_OK')"
+          ) || rollback
+
+          echo "=== 7. Restart systemd service ==="
+          sudo systemctl restart "$SYSTEMD_SERVICE" || rollback
+
+          echo "=== 8. Verify systemd & public health endpoint ==="
+          if ! check_health; then
+            rollback
+          fi
+
+          trap - INT TERM
+          if [ "$VENV_BACKUP" = "1" ] && [ -d "${REMOTE_VENV}.prev" ]; then
+            if rm -rf "${REMOTE_VENV}.prev"; then
+              echo "Removed temporary virtualenv backup after verified deploy."
+            else
+              echo "::warning::Deployment succeeded and is healthy, but failed to remove stale ${REMOTE_VENV}.prev; manual cleanup required before next deploy."
+            fi
+          fi
+
+          echo "DEPLOY_SUCCESS: $DEPLOY_SHA is live and healthy (previous: $PREV_SHA)."
+          REMOTE_EOF
+
+      - name: Clean up temporary SSH files
+        if: always()
+        run: rm -f "$HOME/.ssh/oci_deploy_key" "$HOME/.ssh/known_hosts"
