@@ -157,7 +157,17 @@ def _register_legacy_blueprints(app: Flask) -> None:
 
 def create_app() -> Flask:
     app = Flask(__name__)
-    CORS(app)
+    CORS(
+        app,
+        resources={
+            r"/*": {
+                "origins": [
+                    "https://alllocal.in",
+                    "https://admin.alllocal.in",
+                ]
+            }
+        },
+    )
 
     for bp in (
         auth_bp,
